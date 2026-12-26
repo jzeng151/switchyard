@@ -1,0 +1,17 @@
+name: switchyard
+version: 0.1.0
+description: One explicitly approved local Windows Python test run with process-tree cancellation and separate output tails.
+author: Switchyard contributors
+kind: standalone
+requires_hermes: ">=1.1.0"
+provides_tools: [switchyard_cancel, switchyard_logs, switchyard_run, switchyard_status]
+provides_hooks: [agent_loop_stopped, on_session_end, on_session_finalize, post_approval_response, pre_tool_call]
+config_schema:
+  project:
+    type: str
+    default: ""
+    description: Absolute directory of one trusted Python project with a tests folder. Empty disables launches.
+  timeout_seconds:
+    type: int
+    default: 300
+    description: Execution time limit (1 to 3600 seconds).
