@@ -26,15 +26,21 @@ def project(services):
     if not path.is_absolute() or path.drive.startswith("\\\\"):
         raise ValueError("Configure one absolute local project first")
     root = path.resolve(strict=True)
-    tests = root / "tests"
-    if not tests.is_dir() or tests.resolve() != tests or root.drive.startswith("\\\\"):
-        raise ValueError("Expected a local project with a tests directory")
+    if root.drive.startswith("\\\\"):
+        raise ValueError("Expected a local project")
     if services.policy.check_read(root) or services.policy.check_write(root):
         raise ValueError("Hermes policy rejected this worktree")
     seconds = int(services.settings.get("timeout_seconds", 300))
     if not 1 <= seconds <= 3600:
         raise ValueError("Invalid timeout")
-    return root, seconds
+    plan = runner.resolve(
+        root,
+        services.settings.get("recipe", "unittest"),
+        services.settings.get("node_executable", ""),
+    )
+    if plan.preview and services.redaction.redact(plan.preview) != plan.preview:
+        raise ValueError("Refusing to display sensitive scripts for approval")
+    return root, seconds, plan, runner.worktree_identity(root, plan.name)
 
 
 @dataclass
@@ -43,7 +49,19 @@ class Launch:
     session: str
     root: Path
     seconds: int
+    plan: runner.Recipe
     identity: list
+
+    def current(self, services):
+        try:
+            return project(services) == (
+                self.root,
+                self.seconds,
+                self.plan,
+                self.identity,
+            )
+        except (OSError, ValueError, TypeError):
+            return False
 
 
 _pending = {}
@@ -58,12 +76,13 @@ def check(ctx, event):
         launch = _pending.get(event.args.get("command"))
     if not launch:
         return
-    if launch.session != event.session_id or project(ctx.services) != (
-        launch.root,
-        launch.seconds,
-    ):
-        return hooks.ToolBlock("Worktree or owner changed; submit a new run")
-    reason = f"Switchyard: run {shlex.join(runner.recipe())} in {launch.root} (executes project code; {launch.seconds}s). One run only."
+    if launch.session != event.session_id or not launch.current(ctx.services):
+        return hooks.ToolBlock("Worktree, recipe or owner changed; submit a new run")
+    reason = (
+        f"Switchyard {launch.plan.name}: {launch.plan.preview} "
+        f"run {shlex.join(launch.plan.argv)} in {launch.root} "
+        f"(executes project code; {launch.seconds}s). One run only."
+    )
     return hooks.RequestApproval(
         message=reason, rule_key="switchyard:" + launch.job.name
     )
@@ -81,10 +100,15 @@ def decided(ctx, event):
             if (
                 event.choice in ("once", "session", "always")
                 and event.session_id == launch.session
-                and project(ctx.services) == (launch.root, launch.seconds)
-                and runner.worktree_identity(launch.root) == launch.identity
+                and launch.current(ctx.services)
             ):
-                runner.authorize(launch.job, launch.root, launch.seconds)
+                runner.authorize(
+                    launch.job,
+                    launch.root,
+                    launch.seconds,
+                    launch.plan,
+                    launch.identity,
+                )
             break
 
 
@@ -94,11 +118,11 @@ def jobs(services):
 
 @plugin.tool
 def switchyard_run(call: ToolCall):
-    """Request a single approved Windows unittest run for the configured trusted project."""
+    """Request a single approved Windows check for the configured trusted project."""
     if not call.session_id or call.interrupted:
         return {"error": "No active session"}
     try:
-        root, seconds = project(call.services)
+        root, seconds, plan, identity = project(call.services)
     except (OSError, ValueError, TypeError) as exc:
         return {"error": str(exc)}
     job = jobs(call.services) / uuid.uuid4().hex
@@ -106,9 +130,9 @@ def switchyard_run(call: ToolCall):
     runner.publish(
         job / "session.json", {"session": call.session_id, "key": call.session.key}
     )
-    argv = runner.command(job, root, seconds)
+    argv = runner.command(job, root, seconds, plan)
     command = shlex.join([part.replace("\\", "/") for part in argv])
-    launch = Launch(job, call.session_id, root, seconds, runner.worktree_identity(root))
+    launch = Launch(job, call.session_id, root, seconds, plan, identity)
     with _lock:
         _pending[command] = launch
     try:

@@ -136,12 +136,14 @@ def launch(job, argv, cwd, out, err):
             "TMP",
             "NUMBER_OF_PROCESSORS",
         }
-        block = (
-            "\0".join(
-                f"{a}={b}" for a, b in sorted(os.environ.items()) if a.upper() in keep
+        env = {k.upper(): v for k, v in os.environ.items() if k.upper() in keep}
+        if os.path.basename(argv[0]).lower() == "node.exe":
+            if os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
+                env["PLAYWRIGHT_BROWSERS_PATH"] = os.environ["PLAYWRIGHT_BROWSERS_PATH"]
+            env.update(
+                CI="1", PATH=os.path.dirname(argv[0]) + os.pathsep + env.get("PATH", "")
             )
-            + "\0"
-        )
+        block = "\0".join(f"{k}={v}" for k, v in sorted(env.items())) + "\0"
         flags = (
             EXTENDED_STARTUPINFO_PRESENT | subprocess.CREATE_NO_WINDOW | 0x400
         )  # UNICODE_ENVIRONMENT

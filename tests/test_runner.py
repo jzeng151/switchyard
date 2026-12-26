@@ -61,6 +61,51 @@ class Runner(unittest.TestCase):
         self.assertTrue((self.job / "result.json").exists(), (out, err))
         return self.runtime.status(self.job)
 
+    def test_removed_script_makes_grant_terminal_without_launch(self):
+        import shutil
+        from switchyard import runner
+
+        package = self.root / "package.json"
+        package.write_text('{"scripts":{"test":"node smoke.cjs"}}')
+        plan = runner.resolve(self.root, "npm-test", shutil.which("node.exe"))
+        runner.authorize(self.job, self.root, 12, plan)
+        argv = runner.command(self.job, self.root, 12, plan)
+        package.write_text("{}")
+        proc = subprocess.run(argv, capture_output=True, timeout=12)
+        self.assertNotEqual(proc.returncode, 0)
+        result = runner.status(self.job)
+        self.assertEqual(result["state"], "approval_changed")
+        self.assertIsNone(result["exit_code"])
+        self.assertTrue(result["tree_empty"])
+
+    def test_build_grant_invalidated_by_new_postbuild(self):
+        import json
+        import shutil
+        from switchyard import runner
+
+        package = self.root / "package.json"
+        data = {"scripts": {"build": "node make.cjs"}}
+        (self.root / "make.cjs").write_text('require("fs").writeFileSync("ran","yes")')
+        package.write_text(json.dumps(data))
+
+        def approve(job):
+            plan = runner.resolve(self.root, "npm-build", shutil.which("node.exe"))
+            runner.authorize(job, self.root, 12, plan)
+            return runner.command(job, self.root, 12, plan)
+
+        argv = approve(self.job)
+        data["scripts"]["postbuild"] = "node make.cjs"
+        package.write_text(json.dumps(data))
+        p = subprocess.run(argv, capture_output=True, timeout=16)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(runner.status(self.job)["state"], "approval_changed")
+        self.assertFalse((self.root / "ran").exists())
+        retry = self.path / "fresh"
+        retry.mkdir()
+        p = subprocess.run(approve(retry), capture_output=True, timeout=16)
+        self.assertEqual(p.returncode, 0, runner.status(retry))
+        self.assertEqual((self.root / "ran").read_text(), "yes")
+
     def test_unittest_failure_reports_exit_and_both_streams(self):
         self.start(
             'print("stdout α", flush=True)\nprint("stderr β",file=sys.stderr)\nself.fail("expected failure")'

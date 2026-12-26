@@ -1,4 +1,4 @@
-# Switchyard · Windows runner 0.1.0
+# Switchyard · Windows runner 0.2.0
 
 Development build for **one trusted local Hermes profile and one project**, not a queue. Run the isolated test below before considering a pilot. It does not install anything into your profile. Do not point it at untrusted code: all recipes execute project code under your Windows account. Job Objects manage lifetime, not security isolation.
 
@@ -23,6 +23,22 @@ For only the end-to-end Hermes exercise: `python -B -X utf8 -m unittest tests.te
 
 A dedicated Windows supervisor uses `PROC_THREAD_ATTRIBUTE_JOB_LIST` to attach the workload during `CreateProcessW`, passes only stdin/stdout/stderr handles, and keeps the kill-on-close job handle outside the workload. It never enumerates and kills by process name. If the root exits with active workers it allows a short grace period before terminating leftovers, preserving the root code and recording cleanup. If the supervisor itself dies the job handle closing is a backstop; missing durable evidence is reported conservatively. A held execution lease is distinct from a completed result. The execution limit and Cancel stay active during the grace period. The supervisor reports 124 for timeout or 130 for cancellation even if the original test process exited zero; status preserves the original code separately. An incomplete capture or unverified shutdown returns 125. Check the job result before interpreting a completion event.
 
+## Choose one recipe
+
+The operator sets `plugins.entries.switchyard.settings.recipe`, not the agent. For Node recipes, also set `plugins.entries.switchyard.settings.node_executable` to a trusted absolute path, e.g. `C:/Program Files/nodejs/node.exe`. The selected root must have `package.json` and already-installed dependencies. Use a stable, standalone checkout, not a workspace package or a junction to another directory. No downloads or installation by the runner. A direct CLI must be a regular local file at the path shown; symlink-based installs are unsupported. The integration suite itself requires Node with its bundled npm on PATH in addition to the Python prerequisites.
+
+| Setting | Actual workload |
+|---|---|
+| `unittest` (default) | Isolated Python discovery under `tests` |
+| `npm-test` | Bundled npm CLI beside node.exe: root `npm run test` with pretest/posttest |
+| `npm-build` | Same CLI: root `npm run build` with prebuild/postbuild. Review what your build does; production output depends on your project. |
+
+Node jobs receive `CI=1`, the configured Node directory first on PATH and `PLAYWRIGHT_BROWSERS_PATH` when available, plus the Windows essentials. npm uses `--prefix` for this root, workspaces off, lifecycle enabled and offline resolution. No local `.npmrc`, missing scripts, or oversized script previews. **These are not network or worker limits on arbitrary project code.** Scripts can read local files, load .env, start subprocesses and contact external systems. Only select non-sensitive projects where running the full script chain is safe. Do not use scripts that deploy, install dependencies or require interactive prompts.
+
+The launcher compares project identity, arguments, recipe, timeout and, for Node, package.json bytes, CLI entry bytes and Node file metadata. It rechecks immediately before launch. A changed selection requires a fresh decision. `approval_changed` means the runner rejected the changed input without starting it. Never edit the approved scripts, toolchain or dependencies while a run starts or executes. The runner does not hold a filesystem lock or pin every transitive input. Windows checks a directory identity, not a project sandbox.
+
+Node input fingerprints cover JS/TS (including JSX/TSX, MJS/CJS, MTS/CTS), HTML, CSS, JSON, Svelte and Vue files under the project except `.git`, `node_modules`, `dist`, `build`, `.next`, `coverage`, `test-results` and `playwright-report`. Unknown for oversized samples (over 32 MB), unreadable paths or detected redirects. A match is not a release gate. Output snapshots are best effort, roughly every 400 ms; ask for logs after the completion notice for final tails.
+
 ## Manual pilot (not part of the isolated test)
 
 In a **new disposable environment only**, with an independent root `HERMES_HOME` (not a named profile under the live installation) and independent `HERMES_DESKTOP_USER_DATA_DIR`, copy the `switchyard` folder (not `tests`) into that profile's `plugins` directory. With that profile selected:
@@ -32,6 +48,9 @@ hermes plugins validate switchyard --require-sdk  # from the source folder
 hermes plugins doctor switchyard --ci
 hermes config set plugins.entries.switchyard.settings.project 'C:/absolute/path/to/trusted-project'
 hermes config set plugins.entries.switchyard.settings.timeout_seconds 300
+# Optional, for a trusted standalone Node project instead of unittest:
+# hermes config set plugins.entries.switchyard.settings.node_executable 'C:/Program Files/nodejs/node.exe'
+# hermes config set plugins.entries.switchyard.settings.recipe npm-test
 hermes plugins enable switchyard
 ```
 

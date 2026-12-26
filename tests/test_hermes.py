@@ -77,12 +77,62 @@ class Hermes(unittest.TestCase):
                             "close result",
                             "kill result",
                             "desktop-stop result",
+                            "npm:",
                             "nonlocal",
                             "integration OK",
                         )
                     )
                 )
             )
+
+
+def exercise_npm(root, call, prompts, status, configure):
+    import shutil
+    from tools.terminal_tool import set_approval_callback
+
+    config = "plugins.entries.switchyard.settings."
+    configure(config + "node_executable", Path(shutil.which("node.exe")).as_posix())
+    configure(config + "recipe", "npm-test")
+    manifest = root / "package.json"
+    scripts = {
+        "pretest": "node before.cjs",
+        "test": "node check.cjs",
+        "posttest": "node after.cjs",
+    }
+    text = json.dumps({"name": "local-case", "private": True, "scripts": scripts})
+    manifest.write_text(text)
+    for file in ("before", "check", "after"):
+        (root / (file + ".cjs")).write_text(
+            f'console.log("{file}-ran");require("fs").appendFileSync("order", "{file} ")'
+        )
+    with (root / "check.cjs").open("a") as out:
+        out.write(';console.log("x".repeat(90000)+"check-ran");console.error("brief")')
+    order = root / "order"
+
+    def replace_script(command, desc, **kwargs):
+        prompts.append(desc)
+        manifest.write_text(text.replace("node before.cjs", "node after.cjs"))
+        return "once"
+
+    set_approval_callback(replace_script)
+    rejected = call("run")
+    assert all(cmd in prompts[-1] for cmd in scripts.values()), prompts[-1]
+    assert "error" in rejected and not order.exists(), rejected
+    manifest.write_text(text)
+    set_approval_callback(lambda *a, **kw: "once")
+    accepted = call("run")
+    assert "job_id" in accepted, accepted
+    result = status(accepted["job_id"], ["succeeded", "failed"])
+    logs = call("logs", job_id=accepted["job_id"])
+    assert result["state"] == "succeeded" and result["tree_empty"], logs
+    assert order.read_text() == "before check after " and "check-ran" in logs["stdout"]
+    assert result["recipe"] == "npm-test"
+    assert result["stdout_truncated"] and not result["stderr_truncated"]
+    assert (
+        logs.get("stdout_truncated") is True and logs.get("stderr_truncated") is False
+    ), "missing log truncation metadata"
+    assert logs.get("output_complete") is True and "brief" in logs["stderr"]
+    print("npm: refused edited lifecycle, fresh approval ran in order", flush=True)
 
 
 def exercise():
@@ -337,6 +387,8 @@ def exercise():
         finally:
             control.kill()
             control.wait(5)
+    exercise_npm(root, call, prompts, status, set_config_value)
+    set_approval_callback(answer)
     count = len(prompts)
     set_config_value("terminal.backend", "ssh")
     response = call("run")

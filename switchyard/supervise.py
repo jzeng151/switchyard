@@ -31,7 +31,7 @@ class Tail:
         self.complete = True
 
 
-def fingerprint(root):
+def fingerprint(root, name):
     import hashlib
     from pathlib import Path
 
@@ -42,7 +42,26 @@ def fingerprint(root):
 
     try:
         total = 0
-        for directory, dirs, files in os.walk(root / "tests", onerror=fail):
+        python = name == "unittest"
+        for directory, dirs, files in os.walk(
+            root / "tests" if python else root, onerror=fail
+        ):
+            if not python:
+                dirs[:] = [
+                    d
+                    for d in dirs
+                    if d.lower()
+                    not in {
+                        ".git",
+                        "node_modules",
+                        "dist",
+                        "build",
+                        ".next",
+                        "coverage",
+                        "test-results",
+                        "playwright-report",
+                    }
+                ]
             dirs.sort()
             if any(
                 (Path(directory) / d).is_junction()
@@ -51,7 +70,25 @@ def fingerprint(root):
             ):
                 return None
             for filename in sorted(files):
-                if not filename.lower().endswith(".py"):
+                if not filename.lower().endswith(
+                    ".py"
+                    if python
+                    else (
+                        ".js",
+                        ".jsx",
+                        ".mjs",
+                        ".cjs",
+                        ".ts",
+                        ".tsx",
+                        ".mts",
+                        ".cts",
+                        ".html",
+                        ".css",
+                        ".json",
+                        ".vue",
+                        ".svelte",
+                    )
+                ):
                     continue
                 p = Path(directory) / filename
                 total += p.stat().st_size
@@ -121,14 +158,14 @@ def watch_tree(job, tree, proc, deadline, out, err):
         time.sleep(max(0, min(0.01 if grace_end else 0.03, until - time.monotonic())))
 
 
-def execute(job, root, timeout):
+def execute(job, root, timeout, plan):
     with ExitStack() as stack:
         tree = native.job_object()
         stack.callback(tree.Close)
         with ExitStack() as writers:
             out, err = Tail(writers), Tail(writers)
             deadline = time.monotonic() + timeout
-            proc = native.launch(tree, runner.recipe(), root, out.w, err.w)
+            proc = native.launch(tree, plan.argv, root, out.w, err.w)
             stack.callback(native.close, proc)
         rc, end_state, leftovers = watch_tree(job, tree, proc, deadline, out, err)
         empty = not native.active(tree)
@@ -147,38 +184,61 @@ def execute(job, root, timeout):
         )
 
 
+def approved_recipe(job, root, timeout, name, executable, grant):
+    # Re-read after the source scan, immediately before native process creation.
+    try:
+        plan = runner.resolve(root, name, executable)
+        if (
+            runner.worktree_identity(root, name) == grant["identity"]
+            and runner.command(job, root, timeout, plan) == grant["command"]
+            and grant["evidence"] == plan.evidence
+            and 0 <= time.time() - grant["issued"] <= 60
+        ):
+            return plan
+    except (ValueError, OSError, KeyError, TypeError):
+        pass
+    return None
+
+
 def main():
     job, root = map(Path, sys.argv[1:3])
     timeout = int(sys.argv[3])
-    if [s.replace("\\", "/") for s in sys.argv[4:]] != [
-        "--",
-        *[s.replace("\\", "/") for s in runner.recipe()],
-    ] or not 1 <= timeout <= 3600:
-        return 64
     import json
     import msvcrt
 
     try:
         grant = json.loads((job / "grant.json").read_text())
-        if grant.get("identity") != runner.worktree_identity(root):
+        name = sys.argv[4]
+        expected = grant["command"]
+        if (
+            not 1 <= timeout <= 3600
+            or not 0 <= time.time() - grant["issued"] <= 60
+            or grant["identity"] != runner.worktree_identity(root, name)
+            or [s.replace("\\", "/") for s in sys.argv[1:]]
+            != [s.replace("\\", "/") for s in expected[4:]]
+        ):
             return 64
-    except (OSError, ValueError):
-        return 64
-    if (
-        grant["command"] != runner.command(job, root, timeout)
-        or not 0 <= time.time() - grant["issued"] <= 60
-    ):
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
         return 64
     with (job / "owner").open("x+b") as owner:
         msvcrt.locking(owner.fileno(), msvcrt.LK_NBLCK, 1)
-        start = fingerprint(root)
+        start = fingerprint(root, name)
         if (job / "cancel").exists():
             result = dict(
                 state="cancelled", tree_empty=True, exit_code=None, output_complete=True
             )
         else:
             try:
-                result = execute(job, root, timeout)
+                plan = approved_recipe(job, root, timeout, name, sys.argv[6], grant)
+                if plan is None:
+                    result = dict(
+                        state="approval_changed",
+                        tree_empty=True,
+                        exit_code=None,
+                        output_complete=True,
+                    )
+                else:
+                    result = execute(job, root, timeout, plan)
             except Exception as exc:
                 result = dict(
                     state="cleanup_unverified",
@@ -187,8 +247,9 @@ def main():
                     exit_code=None,
                     output_complete=False,
                 )
-        end = fingerprint(root)
+        end = fingerprint(root, name)
         result.update(
+            recipe=name,
             start_fingerprint=start,
             end_fingerprint=end,
             inputs="unknown"

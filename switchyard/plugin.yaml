@@ -1,6 +1,6 @@
 name: switchyard
-version: 0.1.0
-description: One explicitly approved local Windows Python test run with process-tree cancellation and separate output tails.
+version: 0.2.0
+description: One explicitly approved local Windows check with process-tree cancellation and separate output tails.
 author: Switchyard contributors
 kind: standalone
 requires_hermes: ">=1.1.0"
@@ -10,7 +10,16 @@ config_schema:
   project:
     type: str
     default: ""
-    description: Absolute directory of one trusted Python project with a tests folder. Empty disables launches.
+    description: Absolute directory of one trusted project. Empty disables launches.
+  recipe:
+    type: str
+    default: unittest
+    choices: [unittest, npm-test, npm-build]
+    description: One trusted check. npm executes the named script and its pre/post lifecycle.
+  node_executable:
+    type: str
+    default: ""
+    description: Absolute local node.exe path for Node recipes. No automatic downloads.
   timeout_seconds:
     type: int
     default: 300
