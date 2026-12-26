@@ -51,6 +51,7 @@ class Launch:
     plan: runner.Recipe
     identity: list
     hints: duplicates.Hints
+    approved_sample: tuple[float, str | None] | None = None
 
     def current(self, services):
         try:
@@ -140,6 +141,51 @@ def decided(ctx, event):
                 launch.identity,
                 sample=sample,
             )
+            launch.approved_sample = sample
+
+
+def record_refusal(launch, argv):
+    # The terminal refused before spawning a supervisor. Only consume the
+    # grant we issued for this call, without reopening the approved worktree.
+    job = launch.job
+    if launch.approved_sample is None or not panel.owner(job, launch.session):
+        return None
+    issued, fingerprint = launch.approved_sample
+    result = job / "result.json"
+    message = "Hermes did not start the check. Check the approved worktree and request a new run."
+    try:
+        grant = runner.read_metadata(job / "grant.json")
+        if not runner.grant_is_current(grant) or grant != {
+            "command": argv,
+            "identity": launch.identity,
+            "evidence": launch.plan.evidence,
+            "issued": issued,
+            "approval_fingerprint": fingerprint,
+        }:
+            return None
+        # The supervisor uses the same permanent, exclusive one-shot claim.
+        if result.exists():
+            return None
+        with (job / "owner").open("xb"):
+            if result.exists():
+                return None
+            runner.publish(
+                result,
+                dict(
+                    recipe=launch.plan.name,
+                    state="startup_failed",
+                    error=message,
+                    stderr=message,
+                    exit_code=None,
+                    tree_empty=True,
+                    output_complete=False,
+                    inputs_before_launch="unknown",
+                    inputs="unknown",
+                ),
+            )
+    except (OSError, ValueError, RecursionError):
+        return None
+    return {"job_id": job.name, "state": "startup_failed", "error": message}
 
 
 def jobs(services):
@@ -182,6 +228,14 @@ def switchyard_run(call: ToolCall):
         with _lock:
             _pending.pop(command, None)
     if not isinstance(reply, dict) or not reply.get("session_id"):
+        if (
+            isinstance(reply, dict)
+            and reply.get("executed") is False
+            and "session_id" not in reply
+        ):
+            refusal = record_refusal(launch, argv)
+            if refusal:
+                return refusal
         return {"error": "Hermes did not confirm launch", "detail": str(reply)[:500]}
     if not (job / "grant.json").exists():
         return {

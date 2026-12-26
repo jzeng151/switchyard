@@ -61,6 +61,107 @@ class Runner(unittest.TestCase):
         self.assertTrue((self.job / "result.json").exists(), (out, err))
         return self.runtime.status(self.job)
 
+    def test_gateway_base_python_can_run_vitest_without_site_packages(self):
+        import shutil
+        from unittest.mock import patch
+
+        from switchyard import runner
+
+        (self.root / "package.json").write_text("{}")
+        entry = self.root / "node_modules/vitest/vitest.mjs"
+        entry.parent.mkdir(parents=True)
+        entry.write_text(
+            'console.log(process.argv.slice(2).join(" "));console.error("ok")'
+        )
+        plan = runner.resolve(self.root, "vitest", shutil.which("node.exe"))
+        # A private ._pth keeps site packages out without adding an unapproved
+        # -S flag to the supervisor command. Load the original base runtime.
+        base = Path(sys._base_executable)
+        python = self.path / "python.exe"
+        shutil.copyfile(base, python)
+        python.with_suffix("._pth").write_text(
+            f"{base.parent / 'Lib'}\n{base.parent / 'DLLs'}\n", encoding="utf8"
+        )
+        with patch.object(sys, "executable", str(python)):
+            runner.authorize(self.job, self.root, 15, plan)
+            argv = runner.command(self.job, self.root, 15, plan)
+        wrong = subprocess.run(
+            [sys.executable, *argv[1:]], capture_output=True, timeout=10
+        )
+        self.assertEqual(wrong.returncode, 64, wrong.stderr)
+        self.assertFalse((self.job / "owner").exists())
+        env = {**os.environ, "PATH": f"{base.parent};{os.environ['PATH']}"}
+        proc = subprocess.run(argv, capture_output=True, timeout=20, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = runner.status(self.job)
+        self.assertEqual(result["state"], "succeeded")
+        self.assertEqual(result["stdout"].strip(), "run --maxWorkers=2")
+        self.assertEqual(result["stderr"].strip(), "ok")
+        self.assertTrue(result["tree_empty"] and result["output_complete"])
+        self.assert_final_metrics(result, 1)
+
+    def test_missing_native_runtime_reports_failure_without_starting(self):
+        import json
+        import shutil
+        from unittest.mock import patch
+
+        from switchyard import panel, runner
+
+        package = self.path / "copy"
+        shutil.copytree(PLUGIN, package, ignore=shutil.ignore_patterns("__pycache__"))
+        (package / "native.py").write_text('raise ImportError("private details")')
+        self.source.write_text('from pathlib import Path; Path("ran").touch()')
+        job = self.path / ("a" * 32)
+        job.mkdir()
+        runner.publish(job / "session.json", {"session": "test", "recipe": "unittest"})
+        with patch.object(runner, "__file__", str(package / "runner.py")):
+            runner.authorize(job, self.root, 10)
+            argv = runner.command(job, self.root, 10)
+        proc = subprocess.run(argv, capture_output=True, timeout=15)
+        result = runner.status(job)
+        self.assertEqual(result["state"], "startup_failed", proc.stderr)
+        self.assertEqual(proc.returncode, 125)
+        self.assertIsNone(result["exit_code"])
+        self.assertTrue(result["tree_empty"])
+        self.assertNotIn("metrics", result)
+        self.assertFalse((self.root / "ran").exists())
+        self.assertIn("Windows runner", result["error"])
+        self.assertIn(result["error"], result["stderr"])
+        self.assertIn(result["error"].encode(), proc.stderr)
+        self.assertNotIn("private details", json.dumps(result))
+        self.assertEqual(
+            panel.page(self.path, "test")["jobs"][0]["state"], "startup_failed"
+        )
+        self.assertEqual(panel.page(self.path, "other")["jobs"], [])
+        self.assertNotEqual(
+            subprocess.run(argv, capture_output=True, timeout=10).returncode, 0
+        )
+        self.assertEqual(runner.status(job), result)
+
+    def test_windows_rejects_executable_before_workload_start(self):
+        from switchyard import runner
+
+        node = self.path / "node.exe"
+        node.write_bytes(b"not a Windows executable")
+        (self.root / "package.json").write_text("{}")
+        entry = self.root / "node_modules/vitest/vitest.mjs"
+        entry.parent.mkdir(parents=True)
+        entry.write_text("console.log('should not run')")
+        plan = runner.resolve(self.root, "vitest", str(node))
+        runner.authorize(self.job, self.root, 15, plan)
+        proc = subprocess.run(
+            runner.command(self.job, self.root, 15, plan),
+            capture_output=True,
+            timeout=20,
+        )
+        result = runner.status(self.job)
+        self.assertEqual(result["state"], "startup_failed", result)
+        self.assertEqual(proc.returncode, 125)
+        self.assertIn("Windows error", result["stderr"])
+        self.assertTrue(result["tree_empty"])
+        self.assertIsNone(result["exit_code"])
+        self.assertNotIn("metrics", result)
+
     def test_fixed_node_entrypoints_and_limits(self):
         from switchyard import runner
         import shutil
@@ -168,23 +269,17 @@ class Runner(unittest.TestCase):
     def test_unavailable_peak_does_not_replace_workload_failure(self):
         from unittest.mock import patch
 
-        from switchyard import runner, supervise
+        from switchyard import native, runner, supervise
 
-        jobs = supervise.native.jobs
-        query = jobs.QueryInformationJobObject
+        query = native.query
 
         def unavailable(job, kind):
-            info = query(job, kind)
-            # Setting kill-on-close still needs the limit structure, not the peak.
-            if (
-                kind == jobs.JobObjectExtendedLimitInformation
-                and info["PeakJobMemoryUsed"]
-            ):
+            if kind == native.EXTENDED_LIMITS:
                 raise OSError("peak unavailable")
-            return info
+            return query(job, kind)
 
         self.source.write_text("import os\nos._exit(7)\n")
-        with patch.object(jobs, "QueryInformationJobObject", unavailable):
+        with patch.object(native, "query", unavailable):
             result = supervise.execute(
                 self.job, self.root, 10, runner.resolve(self.root)
             )
@@ -197,7 +292,7 @@ class Runner(unittest.TestCase):
         from switchyard import native
 
         job = native.job_object()
-        self.addCleanup(job.Close)
+        self.addCleanup(native.close, job)
         self.assertEqual(
             native.accounting(job),
             {"cpu_seconds": 0, "total_processes": 0, "peak_commit_bytes": 0},
@@ -582,33 +677,122 @@ while time.monotonic()<end:
         from switchyard import runner
 
         grant = self.job / "grant.json"
-        (self.root / "tests/test_bad.py").write_text(
-            'from pathlib import Path\nPath("ran").touch()'
+        self.source.write_text(
+            'import unittest\nfrom pathlib import Path\nPath("ran").touch()\n'
+            "class Demo(unittest.TestCase):\n    def test_ok(self): pass\n"
         )
         runner.authorize(self.job, self.root, 20)
 
-        def denied(seconds):
-            p = subprocess.run(
-                runner.command(self.job, self.root, seconds),
-                capture_output=True,
-                timeout=6,
-            )
-            self.assertNotEqual(p.returncode, 0)
+        argv = runner.command(self.job, self.root, 20)
+        valid = json.loads(grant.read_text())
+
+        def denied(command):
+            p = subprocess.run(command, capture_output=True, timeout=6)
+            self.assertEqual(p.returncode, 64, p.stderr)
+            self.assertEqual(list(self.job.iterdir()), [grant])
             self.assertFalse((self.root / "ran").exists())
 
-        denied(21)
-        grant.write_text(
-            json.dumps(dict(json.loads(grant.read_text()), issued=time.time() - 120))
-        )
-        denied(20)
+        denied(runner.command(self.job, self.root, 21))
+        denied([*argv, "extra"])
+        denied([argv[0], *argv[2:]])  # Missing isolation flag.
+        denied([argv[0], "-S", *argv[1:]])
+        for change in (
+            {"issued": time.time() - 120},
+            {"command": ["different-python.exe", *argv[1:]]},
+            {"command": [*argv[:3], "different-supervisor.py", *argv[4:]]},
+            {"identity": [[1, 2], [3, None]]},
+            {"evidence": None},
+        ):
+            with self.subTest(change=change):
+                runner.publish(grant, {**valid, **change})
+                denied(argv)
+        runner.publish(grant, valid)
+        # The adapter passes forward slashes through Git Bash.
+        command = [s.replace("\\", "/") for s in argv]
+        subprocess.run(command, capture_output=True, timeout=10, check=True)
+        self.assertTrue((self.root / "ran").exists())
 
-    def test_missing_project_cannot_run_other_tests(self):
+    def test_replaced_tests_rejected_before_scan(self):
+        import shutil
+        from unittest.mock import patch
         from switchyard import runner
 
-        runner.authorize(self.job, self.root, 5)
-        (self.root / "tests").rmdir()
-        p = subprocess.run(
-            runner.command(self.job, self.root, 5), capture_output=True, timeout=8
+        package = self.path / "copy"
+        shutil.copytree(PLUGIN, package, ignore=shutil.ignore_patterns("__pycache__"))
+        (package / "inputs.py").write_text(
+            'from pathlib import Path\ndef fingerprint(root, name): Path(root, "scanned").touch()\n'
+            'def compare(*args): return "unknown"\n'
         )
-        self.assertNotEqual(p.returncode, 0)
+        with patch.object(runner, "__file__", str(package / "runner.py")):
+            runner.authorize(self.job, self.root, 10)
+            argv = runner.command(self.job, self.root, 10)
+        self.source.parent.rename(self.path / "original")
+        self.source.parent.mkdir()
+        self.source.write_text('from pathlib import Path; Path("ran").touch()')
+        wrong = subprocess.run(
+            runner.command(self.job, self.root, 10), capture_output=True, timeout=10
+        )
+        self.assertEqual(wrong.returncode, 64, wrong.stderr)
         self.assertFalse((self.job / "owner").exists())
+        proc = subprocess.run(argv, capture_output=True, timeout=15)
+        self.assertEqual(proc.returncode, 125, proc.stderr)
+        self.assertEqual(runner.status(self.job)["state"], "startup_failed")
+        self.assertFalse((self.root / "scanned").exists())
+        self.assertFalse((self.root / "ran").exists())
+
+    def test_missing_project_cannot_run_other_tests(self):
+        import shutil
+        from switchyard import runner
+
+        self.source.write_text(
+            'import unittest\nfrom pathlib import Path\nPath("ran").touch()\n'
+            "class Demo(unittest.TestCase):\n    def test_ok(self): pass\n"
+        )
+        (self.root / "package.json").write_text("{}")
+        entry = self.root / "node_modules/vitest/vitest.mjs"
+        entry.parent.mkdir(parents=True)
+        entry.write_text('import fs from "node:fs"; fs.writeFileSync("ran", "ok")')
+        for name, folder in (
+            ("unittest", self.root / "tests"),
+            ("unittest", self.root),
+            ("vitest", self.root),
+        ):
+            with self.subTest(name=name, folder=folder):
+                job = self.path / f"{name}-{folder.name}"
+                job.mkdir()
+                plan = runner.resolve(self.root, name, shutil.which("node.exe"))
+                runner.authorize(job, self.root, 10, plan)
+                argv = runner.command(job, self.root, 10, plan)
+                moved = folder.rename(self.path / "moved")
+                try:
+                    proc = subprocess.run(argv, capture_output=True, timeout=15)
+                finally:
+                    moved.rename(folder)
+                result = runner.status(job)
+                self.assertEqual(proc.returncode, 125, result)
+                self.assertEqual(result["state"], "startup_failed")
+                self.assertIsNone(result["exit_code"])
+                self.assertTrue(result["tree_empty"])
+                self.assertNotIn("metrics", result)
+                self.assertIn("project", result["error"])
+                self.assertNotIn(self.root.name, str(result))
+                self.assertEqual(result["stderr"], result["error"])
+                self.assertIn(result["error"].encode(), proc.stderr)
+                self.assertTrue((job / "owner").exists())
+                self.assertFalse((self.root / "ran").exists())
+
+                replay = subprocess.run(argv, capture_output=True, timeout=15)
+                self.assertNotEqual(replay.returncode, 0)
+                self.assertEqual(runner.status(job), result)
+                self.assertFalse((self.root / "ran").exists())
+                retry = self.path / f"retry-{job.name}"
+                retry.mkdir()
+                runner.authorize(retry, self.root, 10, plan)
+                subprocess.run(
+                    runner.command(retry, self.root, 10, plan),
+                    capture_output=True,
+                    timeout=15,
+                    check=True,
+                )
+                self.assertTrue((self.root / "ran").exists())
+                (self.root / "ran").unlink()
