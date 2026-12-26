@@ -1,7 +1,6 @@
 """Switchyard: one explicitly approved, local, session-owned test recipe."""
 
 import json
-import re
 import shlex
 import sys
 import threading
@@ -11,7 +10,7 @@ from pathlib import Path
 
 from hermes_sdk import Plugin, ToolCall, hooks
 
-from . import duplicates, runner
+from . import duplicates, panel, runner
 
 plugin = Plugin()
 
@@ -144,7 +143,8 @@ def switchyard_run(call: ToolCall):
     job = folder / uuid.uuid4().hex
     job.mkdir(parents=True)
     runner.publish(
-        job / "session.json", {"session": call.session_id, "key": call.session.key}
+        job / "session.json",
+        {"session": call.session_id, "key": call.session.key, "recipe": plan.name},
     )
     argv = runner.command(job, root, seconds, plan)
     command = shlex.join([part.replace("\\", "/") for part in argv])
@@ -182,22 +182,10 @@ def switchyard_run(call: ToolCall):
     }
 
 
-def owned(call, job_id):
-    if not re.fullmatch("[a-f0-9]{32}", job_id) or not call.session_id:
-        return None
-    job = jobs(call.services) / job_id
-    try:
-        if json.loads((job / "session.json").read_text())["session"] == call.session_id:
-            return job
-    except (OSError, ValueError, KeyError):
-        pass
-    return None
-
-
 @plugin.tool
 def switchyard_status(call: ToolCall, job_id: str):
     """Read state, resource metrics, input evidence and cleanup for a job in this session."""
-    job = owned(call, job_id)
+    job = panel.owned(call, job_id)
     if not job:
         return {"error": "Unknown job"}
     return {
@@ -208,7 +196,7 @@ def switchyard_status(call: ToolCall, job_id: str):
 @plugin.tool
 def switchyard_logs(call: ToolCall, job_id: str):
     """Read labeled, redacted stdout and stderr tails for this session's run."""
-    job = owned(call, job_id)
+    job = panel.owned(call, job_id)
     if not job:
         return {"error": "Unknown job"}
     result = runner.status(job)
@@ -224,7 +212,7 @@ def switchyard_logs(call: ToolCall, job_id: str):
 @plugin.tool
 def switchyard_cancel(call: ToolCall, job_id: str):
     """Request cancellation. A stopping response is not confirmation that cleanup finished."""
-    job = owned(call, job_id)
+    job = panel.owned(call, job_id)
     if not job:
         return {"error": "Unknown job"}
     if not (job / "result.json").exists():
@@ -262,3 +250,20 @@ def interrupted_turn(ctx, event):
     # dispatching agent_loop_stopped. Normal turns leave background jobs alone.
     if event.interrupted is True:
         cancel_matching(ctx.services, "session", event.session_id)
+
+
+# The gateway supplies the authorized session. Never accept an owner, path,
+# command or launch request from Desktop parameters.
+@plugin.rpc("list")
+def list_jobs(ctx, params):
+    return panel.page(jobs(ctx.services), ctx.session_id)
+
+
+@plugin.rpc("logs")
+def read_logs(ctx, params):
+    return switchyard_logs(ctx, params.get("job_id"))
+
+
+@plugin.rpc("cancel")
+def stop_job(ctx, params):
+    return switchyard_cancel(ctx, params.get("job_id"))

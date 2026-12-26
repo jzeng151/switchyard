@@ -1,4 +1,4 @@
-# Switchyard · Windows runner 0.2.0
+# Switchyard · Windows runner 0.3.0
 
 Development build for **one trusted local Hermes profile and one project**, not a queue. Run the isolated test below before considering a pilot. It does not install anything into your profile. Do not point it at untrusted code: all recipes execute project code under your Windows account. Job Objects manage lifetime, not security isolation.
 
@@ -9,6 +9,8 @@ Use a native Windows Hermes Python environment with `hermes_sdk`, `pywin32` (run
 ```bash
 python -B -X utf8 -m unittest discover -s tests -v
 ```
+
+For the pane tests, run `node --test tests/test_panel.mjs` with Node 24 and a Hermes Desktop source checkout with its test dependencies installed. Set `HERMES_DESKTOP_DIR` to the absolute `apps/desktop` folder if it is not in the default Windows installation. These component tests substitute the host boundary; the Python integration test separately invokes the registered RPC handlers.
 
 For only the end-to-end Hermes exercise: `python -B -X utf8 -m unittest tests.test_hermes -v`. It creates its own temporary profile, loads the plugin through the installed manager, and uses a scripted CLI approval callback for a throwaway project. It does not contact a model. The Hermes Stop and close events are sent through the plugin dispatcher. This is not a click test of Desktop or proof a notice reached a user. Launch `unittest` as shown; the inner fixture is not a standalone command. Do not use Switchyard to run this project's own integration tests recursively.
 
@@ -27,16 +29,24 @@ A dedicated Windows supervisor uses `PROC_THREAD_ATTRIBUTE_JOB_LIST` to attach t
 
 If you’re about to start a check that may already be running in this chat, the approval prompt shows **Possible duplicate** and the earlier job’s short ID. Reject the new request to leave the original alone. Approve it to start a separate job with its own logs and cancellation. The launch receipt’s `possible_duplicates` field contains the full matching IDs observed before approval; the other job may have finished while you were deciding.
 
-Matching compares the configured worktree and its directory identity, effective recipe and arguments, time limit, recipe evidence and sampled source fingerprint. It only considers running jobs in this session. A new request checks the sampled files again. For a rapid repeat, **Inputs not compared** means the same recipe was just approved but there is no launch sample yet. The receipt lists those IDs separately in `recent_approvals`, not as sampled matches. Missing evidence or a job launched before this feature can mean **no warning**. Two simultaneous requests can miss each other before launch.
+Matching compares the configured worktree and its directory identity, effective recipe and arguments, time limit, recipe evidence and sampled source fingerprint. It only considers running jobs in this session. The panel compares the runs’ launch snapshots, not the current contents of your editor. A new request checks the sampled files again. For a rapid repeat, **Inputs not compared** means the same recipe was just approved but there is no launch sample yet. The receipt lists those IDs separately in `recent_approvals`, not as sampled matches. Missing evidence or a job launched before this feature can mean **no warning**. Two simultaneous requests can miss each other before launch and still show up as a pair in the panel later.
 
 The sample does not cover every dependency, environment variable or test input. A match is a reason to look, not evidence that the two runs would have the same result. Switchyard never skips, joins, cancels or reuses a check based on a match.
+
+## Inspect jobs in Hermes Desktop
+
+Install the package with `desktop/plugin.js` inside `switchyard/` and enable the Python plugin in the same test profile as the chat (see the pilot below). In Desktop, turn on the **Switchyard** Desktop plugin under **Settings → Plugins → Manage plugins → Installed**. Reload Desktop plugins from the command palette if needed. Open the **Switchyard** pane on the right and focus a local chat that has run a check.
+
+- The pane lists the chat’s active jobs first and up to 20 recent results, ordered by when the result was saved. Denied requests have no grant and are not listed. It does not inventory other chats, projects on disk, or terminal jobs launched outside Switchyard.
+- Select a run to inspect its state, resource use and separate output tails. A possible duplicate is another job, not a second viewer of this one. Check the short ID before confirming a cancellation. `stopping` is a request, not proof of cleanup.
+- The panel uses the gateway’s session-scoped `plugin.switchyard.list`, `.logs` and `.cancel` RPCs. Ownership is checked against the session supplied by Hermes, not an owner claimed in the request body. There is no launch RPC. The Desktop pane does not need a model turn to refresh or to request cancellation.
 
 ## Read a run’s resource use
 
 `switchyard_status(job_id)` includes `metrics` for the owned Windows Job Object, not the supervisor or other jobs. Live snapshots are best effort. The supervisor saves and prints a final sample after tree shutdown, including failures, timeouts and cancellations.
 
 - `elapsed_seconds`: monotonic time from launch through the last tree check, including descendant cleanup but not approval, input scans or final log draining. This is not CPU time or a measure of time spent waiting for a model.
-- `cpu_seconds`: [user plus kernel time](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_accounting_information) across the tree, including exited workers (10 million ticks per second). Parallel work can exceed elapsed time. `total_processes` counts all processes associated over the run, not simultaneous workers.
+- `cpu_seconds`: [user plus kernel time](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_accounting_information) across the tree, including exited workers (10 million ticks per second). Parallel work can exceed elapsed time. `total_processes` counts all processes associated over the run, not simultaneous workers. Windows helper processes can count too.
 - `peak_commit_bytes`: [PeakJobMemoryUsed](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_extended_limit_information), the job-wide high-water mark of committed memory, not resident RAM or a sum of individual peaks.
 - `started_at_unix_s` and `finished_at_unix_s`: UTC Unix seconds. Compare two completed runs in this session: an overlap is indicated when the later start precedes the earlier finish. These are supervisor observations; allow for polling, clock changes and system sleep. Overlap alone does not prove contention.
 

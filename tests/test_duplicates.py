@@ -244,3 +244,22 @@ class Duplicates(unittest.TestCase):
             (job / name).touch()
             self.assertEqual(hints().recent, [], name)
             (job / name).unlink()
+
+    def test_recent_results_include_older_submission_finishing_last(self):
+        from switchyard import panel
+
+        for i in range(23):
+            job = self.jobs / f"{i:032x}"
+            job.mkdir(parents=True)
+            runner.publish(job / "session.json", {"session": "here"})
+            runner.publish(job / "grant.json", {})
+            runner.publish(
+                job / "result.json", {"state": None if i == 21 else "succeeded"}
+            )
+            modified = time.time() - (-1 if i == 21 else i)
+            os.utime(job / "result.json", (modified, modified))
+        page = panel.page(self.jobs, "here")
+        self.assertTrue(page["limited"])
+        self.assertEqual(
+            [j["job_id"] for j in page["jobs"]], [f"{i:032x}" for i in range(20)]
+        )

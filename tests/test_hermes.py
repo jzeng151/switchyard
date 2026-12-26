@@ -77,7 +77,7 @@ class Hermes(unittest.TestCase):
                             "close result",
                             "kill result",
                             "desktop-stop result",
-                            "duplicates:",
+                            "panel:",
                             "npm:",
                             "nonlocal",
                             "integration OK",
@@ -87,7 +87,35 @@ class Hermes(unittest.TestCase):
             )
 
 
-def exercise_duplicates(root, source, call, prompts, wait_for, status):
+def panel(session, method, **params):
+    from hermes_cli.plugin_rpc import plugin_rpc_handler
+
+    handler = plugin_rpc_handler("plugin.switchyard." + method)
+    assert handler, f"Missing Desktop method {method}"
+    return handler(params, session_id=session)
+
+
+def check_history(session, ident, info, logs):
+    page = panel(session, "list")
+    assert not page["limited"]
+    assert len(page["jobs"]) == 1, page
+    row = page["jobs"][0]
+    assert row["job_id"] == ident and row["recipe"] == "unittest"
+    assert row["metrics"] == info["metrics"] and row["state"] == "succeeded"
+    assert row["submitted_at_unix_s"] > 0 and row["possible_duplicates"] == []
+    assert not {"stdout", "stderr", "command", "session", "key"}.intersection(row)
+    assert panel(session, "logs", job_id=ident) == logs
+    assert panel(session, "cancel", job_id=ident)["state"] == "succeeded"
+    assert panel("other", "list", session_id=session)["jobs"] == []
+    assert panel(None, "list", session_id=session).get("error")
+    for method in ("logs", "cancel"):
+        assert panel("other", method, job_id=ident, session_id=session).get("error")
+        for bad in (None, 3, {}, "../bad", "f" * 32):
+            assert panel(session, method, job_id=bad).get("error")
+    print("panel: history and session checks passed", flush=True)
+
+
+def exercise_duplicates(root, source, call, session, prompts, wait_for, status):
     from terminal_backends.process_registry import process_registry
 
     gate = root / "release-pair"
@@ -117,19 +145,33 @@ def exercise_duplicates(root, source, call, prompts, wait_for, status):
         )
         assert first != second
         assert first in created[-1]["possible_duplicates"]
-        assert call("cancel", job_id=second)["state"] in ("stopping", "cancelled")
+        rows = {j["job_id"]: j for j in panel(session, "list")["jobs"]}
+        assert rows[first]["possible_duplicates"] == [second] and rows[second][
+            "possible_duplicates"
+        ] == [first], rows
+        assert panel("other", "cancel", job_id=first, session_id=session).get("error")
+        assert panel(session, "cancel", job_id=second)["state"] in (
+            "stopping",
+            "cancelled",
+        )
         assert status(second, ["cancelled"])["tree_empty"]
-        assert call("status", job_id=first)["state"] == "running"
+        survivor = next(
+            j for j in panel(session, "list")["jobs"] if j["job_id"] == first
+        )
+        assert survivor["state"] == "running" and survivor["possible_duplicates"] == []
         source.write_text(source.read_text() + "# edited between requests\n")
         third = start()
         assert "Possible duplicate" not in prompts[-1] and not created[-1].get(
             "possible_duplicates"
         )
+        assert not any(
+            row["possible_duplicates"] for row in panel(session, "list")["jobs"]
+        )
         gate.touch()
         assert status(first, ["succeeded"])["inputs"] == "changed"
         assert status(third, ["succeeded"])["inputs"] == "unchanged"
         print(
-            "duplicates: matching checks both launched, one cancelled, edit distinguished",
+            "panel: matching checks both launched, one cancelled, edit distinguished",
             flush=True,
         )
     finally:
@@ -299,6 +341,9 @@ def exercise():
     assert event["exit_code"] == 0 and accepted["job_id"] in event["output"]
     assert call("status", job_id=accepted["job_id"]) == info
     assert call("logs", job_id="../bad").get("error")
+    check_history(
+        session, accepted["job_id"], info, call("logs", job_id=accepted["job_id"])
+    )
     (root / "launched").unlink()
     choice = "deny"
     previous = len(prompts)
@@ -328,7 +373,7 @@ def exercise():
                 raise AssertionError("no event before deadline")
             time.sleep(0.03)
 
-    exercise_duplicates(root, source, call, prompts, wait_for, status)
+    exercise_duplicates(root, source, call, session, prompts, wait_for, status)
     worker = "import time,os,sys\nfrom pathlib import Path\np=Path(sys.argv[1]);p.with_suffix('.pid').write_text(str(os.getpid()))\nuntil=time.monotonic()+23\nwhile time.monotonic()<until:\n for suffix in ['ready','probe','beforestop']:\n  if Path(suffix).exists():p.with_suffix('.'+suffix).touch()\n time.sleep(.03)\n"
     (root / "worker.py").write_text(worker)
     source.write_text(
