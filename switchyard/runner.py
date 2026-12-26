@@ -80,7 +80,7 @@ def npm_recipe(root, node, name, manifest):
 def resolve(root, name="unittest", executable=""):
     if name == "unittest":
         return Recipe(name, tuple(recipe()))
-    if name not in ("npm-test", "npm-build"):
+    if name not in ("npm-test", "npm-build", "vitest", "playwright"):
         raise ValueError("Unknown Switchyard recipe")
     node = local_file(Path(executable))
     if node.name.lower() != "node.exe":
@@ -89,7 +89,14 @@ def resolve(root, name="unittest", executable=""):
     if package.stat().st_size > 2_000_000:
         raise ValueError("Oversized package.json")
     raw = package.read_bytes()
-    cli, flags, preview = npm_recipe(root, node, name, raw)
+    if name == "playwright":
+        cli = local_file(root / "node_modules/@playwright/test/cli.js")
+        flags, preview = ("test", "--workers=1"), ""
+    elif name == "vitest":
+        cli = local_file(root / "node_modules/vitest/vitest.mjs")
+        flags, preview = ("run", "--maxWorkers=2"), ""
+    else:
+        cli, flags, preview = npm_recipe(root, node, name, raw)
     st = node.stat()
     digest = hashlib.sha256(raw)
     digest.update(hashlib.sha256(cli.read_bytes()).digest())

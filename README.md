@@ -32,6 +32,8 @@ The operator sets `plugins.entries.switchyard.settings.recipe`, not the agent. F
 | `unittest` (default) | Isolated Python discovery under `tests` |
 | `npm-test` | Bundled npm CLI beside node.exe: root `npm run test` with pretest/posttest |
 | `npm-build` | Same CLI: root `npm run build` with prebuild/postbuild. Review what your build does; production output depends on your project. |
+| `vitest` | `node_modules/vitest/vitest.mjs run --maxWorkers=2` |
+| `playwright` | `node_modules/@playwright/test/cli.js test --workers=1`, browsers already installed |
 
 Node jobs receive `CI=1`, the configured Node directory first on PATH and `PLAYWRIGHT_BROWSERS_PATH` when available, plus the Windows essentials. npm uses `--prefix` for this root, workspaces off, lifecycle enabled and offline resolution. No local `.npmrc`, missing scripts, or oversized script previews. **These are not network or worker limits on arbitrary project code.** Scripts can read local files, load .env, start subprocesses and contact external systems. Only select non-sensitive projects where running the full script chain is safe. Do not use scripts that deploy, install dependencies or require interactive prompts.
 
@@ -50,7 +52,7 @@ hermes config set plugins.entries.switchyard.settings.project 'C:/absolute/path/
 hermes config set plugins.entries.switchyard.settings.timeout_seconds 300
 # Optional, for a trusted standalone Node project instead of unittest:
 # hermes config set plugins.entries.switchyard.settings.node_executable 'C:/Program Files/nodejs/node.exe'
-# hermes config set plugins.entries.switchyard.settings.recipe npm-test
+# hermes config set plugins.entries.switchyard.settings.recipe vitest
 hermes plugins enable switchyard
 ```
 

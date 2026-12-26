@@ -14,7 +14,7 @@ config_schema:
   recipe:
     type: str
     default: unittest
-    choices: [unittest, npm-test, npm-build]
+    choices: [unittest, npm-test, npm-build, vitest, playwright]
     description: One trusted check. npm executes the named script and its pre/post lifecycle.
   node_executable:
     type: str
