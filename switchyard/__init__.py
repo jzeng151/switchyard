@@ -1,0 +1,222 @@
+"""Switchyard: one explicitly approved, local, session-owned test recipe."""
+
+import json
+import re
+import shlex
+import sys
+import threading
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+from hermes_sdk import Plugin, ToolCall, hooks
+
+from . import runner
+
+plugin = Plugin()
+
+
+def project(services):
+    if (
+        sys.platform != "win32"
+        or services.host_settings.get("terminal.backend") != "local"
+    ):
+        raise ValueError("Switchyard requires a local Windows terminal")
+    path = Path(services.settings.get("project", "") or "")
+    if not path.is_absolute() or path.drive.startswith("\\\\"):
+        raise ValueError("Configure one absolute local project first")
+    root = path.resolve(strict=True)
+    tests = root / "tests"
+    if not tests.is_dir() or tests.resolve() != tests or root.drive.startswith("\\\\"):
+        raise ValueError("Expected a local project with a tests directory")
+    if services.policy.check_read(root) or services.policy.check_write(root):
+        raise ValueError("Hermes policy rejected this worktree")
+    seconds = int(services.settings.get("timeout_seconds", 300))
+    if not 1 <= seconds <= 3600:
+        raise ValueError("Invalid timeout")
+    return root, seconds
+
+
+@dataclass
+class Launch:
+    job: Path
+    session: str
+    root: Path
+    seconds: int
+    identity: list
+
+
+_pending = {}
+_lock = threading.Lock()
+
+
+@plugin.on(hooks.tool.before_call)
+def check(ctx, event):
+    if event.tool_name != "terminal":
+        return
+    with _lock:
+        launch = _pending.get(event.args.get("command"))
+    if not launch:
+        return
+    if launch.session != event.session_id or project(ctx.services) != (
+        launch.root,
+        launch.seconds,
+    ):
+        return hooks.ToolBlock("Worktree or owner changed; submit a new run")
+    reason = f"Switchyard: run {shlex.join(runner.recipe())} in {launch.root} (executes project code; {launch.seconds}s). One run only."
+    return hooks.RequestApproval(
+        message=reason, rule_key="switchyard:" + launch.job.name
+    )
+
+
+@plugin.on(hooks.approval.resolved)
+def decided(ctx, event):
+    # Require an actual, correlated decision, not just absence of a denial.
+    if not (event.pattern_key or "").startswith("plugin_rule:switchyard:"):
+        return
+    with _lock:
+        for launch in _pending.values():
+            if event.pattern_key != "plugin_rule:switchyard:" + launch.job.name:
+                continue
+            if (
+                event.choice in ("once", "session", "always")
+                and event.session_id == launch.session
+                and project(ctx.services) == (launch.root, launch.seconds)
+                and runner.worktree_identity(launch.root) == launch.identity
+            ):
+                runner.authorize(launch.job, launch.root, launch.seconds)
+            break
+
+
+def jobs(services):
+    return services.data_dir / "jobs"
+
+
+@plugin.tool
+def switchyard_run(call: ToolCall):
+    """Request a single approved Windows unittest run for the configured trusted project."""
+    if not call.session_id or call.interrupted:
+        return {"error": "No active session"}
+    try:
+        root, seconds = project(call.services)
+    except (OSError, ValueError, TypeError) as exc:
+        return {"error": str(exc)}
+    job = jobs(call.services) / uuid.uuid4().hex
+    job.mkdir(parents=True)
+    runner.publish(
+        job / "session.json", {"session": call.session_id, "key": call.session.key}
+    )
+    argv = runner.command(job, root, seconds)
+    command = shlex.join([part.replace("\\", "/") for part in argv])
+    launch = Launch(job, call.session_id, root, seconds, runner.worktree_identity(root))
+    with _lock:
+        _pending[command] = launch
+    try:
+        reply = call.services.tools.call(
+            "terminal",
+            {
+                "command": command,
+                "workdir": root.as_posix(),
+                "background": True,
+                "notify": True,
+            },
+        )
+    finally:
+        with _lock:
+            _pending.pop(command, None)
+    if not isinstance(reply, dict) or not reply.get("session_id"):
+        return {"error": "Hermes did not confirm launch", "detail": str(reply)[:500]}
+    if not (job / "grant.json").exists():
+        return {
+            "error": "No matching approval for the current project; no test authorized"
+        }
+    if call.interrupted:
+        (job / "cancel").touch()
+    return {
+        "job_id": job.name,
+        "process": reply["session_id"],
+        "notification_requested": True,
+        "notification_armed": reply.get("notify_on_complete", False),
+    }
+
+
+def owned(call, job_id):
+    if not re.fullmatch("[a-f0-9]{32}", job_id) or not call.session_id:
+        return None
+    job = jobs(call.services) / job_id
+    try:
+        if json.loads((job / "session.json").read_text())["session"] == call.session_id:
+            return job
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
+
+
+@plugin.tool
+def switchyard_status(call: ToolCall, job_id: str):
+    """Read the latest state, input evidence and cleanup result for a job in this session."""
+    job = owned(call, job_id)
+    if not job:
+        return {"error": "Unknown job"}
+    return {
+        k: v for k, v in runner.status(job).items() if k not in ("stdout", "stderr")
+    }
+
+
+@plugin.tool
+def switchyard_logs(call: ToolCall, job_id: str):
+    """Read labeled, redacted stdout and stderr tails for this session's run."""
+    job = owned(call, job_id)
+    if not job:
+        return {"error": "Unknown job"}
+    result = runner.status(job)
+    logs = {
+        k: call.services.redaction.redact(result.get(k, ""))
+        for k in ("stdout", "stderr")
+    }
+    for key in ("stdout_truncated", "stderr_truncated", "output_complete"):
+        logs[key] = result.get(key)
+    return logs
+
+
+@plugin.tool
+def switchyard_cancel(call: ToolCall, job_id: str):
+    """Request cancellation. A stopping response is not confirmation that cleanup finished."""
+    job = owned(call, job_id)
+    if not job:
+        return {"error": "Unknown job"}
+    if not (job / "result.json").exists():
+        (job / "cancel").touch()
+    return switchyard_status(call, job_id)
+
+
+def cancel_matching(services, field, value):
+    if not value:
+        return
+    for file in jobs(services).glob("*/session.json"):
+        try:
+            if (
+                not (file.parent / "result.json").exists()
+                and json.loads(file.read_text()).get(field) == value
+            ):
+                (file.parent / "cancel").touch()
+        except (OSError, ValueError):
+            continue
+
+
+@plugin.on(hooks.session.close)
+def finalize(ctx, event):
+    cancel_matching(ctx.services, "session", event.session_id)
+
+
+@plugin.on(hooks.turn.interrupted)
+def interrupt(ctx, event):
+    cancel_matching(ctx.services, "key", event.session_key)
+
+
+@plugin.on(hooks.turn.end)
+def interrupted_turn(ctx, event):
+    # The canonical Desktop gateway can finish an interrupted turn without
+    # dispatching agent_loop_stopped. Normal turns leave background jobs alone.
+    if event.interrupted is True:
+        cancel_matching(ctx.services, "session", event.session_id)

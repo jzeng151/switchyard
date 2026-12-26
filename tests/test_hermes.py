@@ -1,0 +1,349 @@
+"""Hermes test host. Run in a new process with disposable home, not your own profile."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+PLUGIN = Path(__file__).resolve().parents[1] / "switchyard"
+
+
+class Hermes(unittest.TestCase):
+    def test_checked_dispatch_in_isolated_home(self):
+        scratch = Path(os.environ["HERMES_HOME"]) / "cache/scratch"
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch, prefix="sy-") as wd:
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if k.upper()
+                in {
+                    "SYSTEMDRIVE",
+                    "SYSTEMROOT",
+                    "WINDIR",
+                    "COMSPEC",
+                    "PATHEXT",
+                    "PATH",
+                    "NUMBER_OF_PROCESSORS",
+                    "PROCESSOR_ARCHITECTURE",
+                }
+            }
+            for k in (
+                "HERMES_HOME",
+                "HOME",
+                "USERPROFILE",
+                "LOCALAPPDATA",
+                "APPDATA",
+                "TEMP",
+                "TMP",
+                "TMPDIR",
+            ):
+                folder = Path(wd) / k
+                folder.mkdir()
+                env[k] = str(folder)
+            env.update(
+                PYTHONUTF8="1",
+                PYTHONDONTWRITEBYTECODE="1",
+                HERMES_INTERACTIVE="1",
+                MSYS2_ARG_CONV_EXCL="*",
+            )
+            p = subprocess.run(
+                [sys.executable, "-B", __file__, "fixture"],
+                cwd=wd,
+                env=env,
+                timeout=110,
+                text=True,
+                capture_output=True,
+                encoding="utf8",
+                errors="replace",
+            )
+            self.assertEqual(p.returncode, 0, (p.stdout[-1800:], p.stderr[-1900:]))
+            self.assertIn("integration OK", p.stdout)
+            print(
+                "\n".join(
+                    line
+                    for line in p.stdout.splitlines()
+                    if line.startswith(
+                        (
+                            "registered",
+                            "no terminal",
+                            "received",
+                            "cancel result",
+                            "stop result",
+                            "close result",
+                            "kill result",
+                            "desktop-stop result",
+                            "nonlocal",
+                            "integration OK",
+                        )
+                    )
+                )
+            )
+
+
+def exercise():
+    # Never run test-only configuration or approval callbacks in a live profile.
+    tmp = Path.cwd()
+    if (
+        not tmp.name.startswith("sy-")
+        or Path(os.environ["HERMES_HOME"]).resolve() != tmp / "HERMES_HOME"
+        or Path.home() != tmp / "USERPROFILE"
+        or any((tmp / "HERMES_HOME").iterdir())
+    ):
+        raise RuntimeError("This fixture requires an empty isolated test home")
+    import model_tools  # noqa: F401 -- registers the real terminal tool
+    from gateway.session_context import set_session_vars
+    from hermes_cli.config import set_config_value
+    from hermes_cli.plugins import get_plugin_manager, invoke_hook
+    from hermes_cli.plugins_manifest import parse_manifest_file
+    from tools.calls import handle_function_call
+    from tools.registry import registry
+    from tools.terminal_tool import set_approval_callback
+
+    set_session_vars(
+        platform="cli",
+        session_key="sy-local-route",
+        session_id="switchyard-local-check",
+    )
+    root = Path.cwd() / "trusted project"
+    (root / "tests").mkdir(parents=True)
+    source = root / "tests/test_case.py"
+    source.write_text(
+        'import unittest\nfrom pathlib import Path\nclass Case(unittest.TestCase):\n def test_it(self):\n  Path("launched").touch()\n  print("Hello from Hermes")\n'
+    )
+    set_config_value("plugins.entries.switchyard.settings.project", root.as_posix())
+    set_config_value("terminal.backend", "local")
+    mgr = get_plugin_manager()
+    assert Path(mgr.scope_key).resolve() == Path(os.environ["HERMES_HOME"]).resolve()
+    assert (PLUGIN / "plugin.yaml").exists(), "Missing Switchyard plugin manifest"
+    manifest = parse_manifest_file(PLUGIN / "plugin.yaml", PLUGIN, "user", "")
+    mgr._load_plugin(manifest)
+    sy = [n for n in registry.get_all_tool_names() if n.startswith("switchyard_")]
+    print("registered", sy, flush=True)
+    assert "switchyard_run" in sy, [x.error for x in mgr.failed_loads()]
+    session = "switchyard-local-check"
+
+    def call(op, **args):
+        raw = handle_function_call(
+            "switchyard_" + op,
+            args,
+            session_id=session,
+            task_id="sy-profile-test",
+            tool_call_id=os.urandom(6).hex(),
+            enabled_tools=sy + ["terminal", "process_manage"],
+        )
+        return json.loads(raw) if isinstance(raw, str) else raw
+
+    prompts = []
+    choice = "deny"
+
+    def answer(command, desc, **kwargs):
+        prompts.append(desc)
+        print("approval", choice, desc[:185], flush=True)
+        return choice
+
+    set_approval_callback(answer)
+    denied = call("run")
+    print("denied", str(denied)[:240], flush=True)
+    assert (
+        "error" in denied
+        and prompts
+        and "unittest" in prompts[0]
+        and str(root.name) in prompts[0]
+        and not (root / "launched").exists()
+    )
+    choice = "always"
+    accepted = call("run")
+    print("accepted", str(accepted)[:550], flush=True)
+    assert "job_id" in accepted and len(prompts) >= 2
+
+    def status(job, states):
+        until = time.monotonic() + 15
+        while True:
+            a = call("status", job_id=job)
+            if a.get("state") in states:
+                return a
+            if "error" in a or time.monotonic() >= until:
+                raise AssertionError(str(a)[:500])
+            time.sleep(0.08)
+
+    info = status(accepted["job_id"], ["succeeded"])
+    print("normal", str(info)[:220], flush=True)
+    assert info["tree_empty"] and (root / "launched").exists()
+    assert "Hello from Hermes" in call("logs", job_id=accepted["job_id"])["stdout"]
+    import psutil
+    from terminal_backends.process_registry import process_registry
+
+    notice = process_registry.completion_queue.get(timeout=12)
+    assert (
+        notice["session_id"] == accepted["process"]
+        and notice["exit_code"] == 0
+        and accepted["job_id"] in notice["output"]
+    ), notice
+    print("received Hermes completion event", flush=True)
+    event = process_registry.wait(accepted["process"], timeout=12)
+    print("process outcome", str(event)[:180], flush=True)
+    assert event["exit_code"] == 0 and accepted["job_id"] in event["output"]
+    assert call("status", job_id=accepted["job_id"]) == info
+    assert call("logs", job_id="../bad").get("error")
+    (root / "launched").unlink()
+    choice = "deny"
+    previous = len(prompts)
+    set_config_value("plugins.entries.switchyard.settings.timeout_seconds", "45")
+    assert call("run").get("error") and len(prompts) > previous and "45s" in prompts[-1]
+    assert not (root / "launched").exists()
+    choice = "once"
+    session = "different-session"
+    assert call("logs", job_id=accepted["job_id"]).get("error")
+    assert call("cancel", job_id=accepted["job_id"]).get("error")
+    session = "switchyard-local-check"
+    blocked = handle_function_call(
+        "switchyard_run",
+        {},
+        session_id=session,
+        task_id="sy-profile-test",
+        enabled_tools=sy,
+    )
+    assert "error" in str(blocked) and not (root / "launched").exists(), blocked
+    print("no terminal grant: denied", flush=True)
+
+    def wait_for(pred):
+        until = time.monotonic() + 12
+        while not pred():
+            if time.monotonic() > until:
+                raise AssertionError("no event before deadline")
+            time.sleep(0.03)
+
+    worker = "import time,os,sys\nfrom pathlib import Path\np=Path(sys.argv[1]);p.with_suffix('.pid').write_text(str(os.getpid()))\nuntil=time.monotonic()+23\nwhile time.monotonic()<until:\n for suffix in ['ready','probe','beforestop']:\n  if Path(suffix).exists():p.with_suffix('.'+suffix).touch()\n time.sleep(.03)\n"
+    (root / "worker.py").write_text(worker)
+    source.write_text(
+        'import unittest,sys,subprocess\nclass T(unittest.TestCase):\n def test_tree(self):\n  subprocess.run([sys.executable,"-I","worker.py","owned"],check=True)\n'
+    )
+    for action in ["cancel", "stop", "close", "kill", "desktop-stop"]:
+        for old in [
+            "owned.ready",
+            "owned.beforestop",
+            "beforestop",
+            "other.ready",
+            "probe",
+            "other.probe",
+            "owned.probe",
+        ]:
+            (root / old).unlink(missing_ok=True)
+        (root / "ready").touch()
+        control = subprocess.Popen(
+            [sys.executable, "-I", "worker.py", "other"], cwd=root
+        )
+        try:
+            a = call("run")
+            print(action, "start", a, flush=True)
+            ident = a["job_id"]
+            wait_for(
+                lambda: (
+                    (root / "owned.ready").exists() and (root / "other.ready").exists()
+                )
+            )
+            pid = int((root / "owned.pid").read_text())
+            assert psutil.pid_exists(pid)
+            if action == "cancel":
+                call("cancel", job_id=ident)
+                call("cancel", job_id=ident)
+            elif action == "stop":
+                invoke_hook(
+                    "agent_loop_stopped",
+                    session_key="sy-local-route",
+                    platform="cli",
+                    reason="stop",
+                    invalidation_reason="stop",
+                )
+            elif action == "desktop-stop":
+                # The canonical Desktop gateway can end an interrupted turn
+                # without a separate agent_loop_stopped notification.
+                from agent.turn_observer_lifecycle import (
+                    mark_turn_started,
+                    observe_turn_completion,
+                )
+                from types import SimpleNamespace
+
+                def finish_interrupted(owner):
+                    agent = SimpleNamespace(session_id=owner)
+                    try:
+                        with observe_turn_completion(agent):
+                            mark_turn_started(
+                                agent,
+                                turn_id="pilot",
+                                session_id=owner,
+                                task_id="sy-local-route",
+                                platform="desktop",
+                            )
+                            raise InterruptedError("test stop")
+                    except InterruptedError:
+                        pass
+
+                finish_interrupted("unrelated-session")
+                invoke_hook(
+                    "on_session_end",
+                    session_id=session,
+                    platform="desktop",
+                    turn_id="normal",
+                    completed=True,
+                    interrupted=False,
+                    turn_exit_reason="completed",
+                )
+                (root / "beforestop").touch()
+                wait_for(lambda: (root / "owned.beforestop").exists())
+                assert call("status", job_id=ident)["state"] == "running"
+                finish_interrupted(session)
+                if call("status", job_id=ident)["state"] not in (
+                    "stopping",
+                    "cancelled",
+                ):
+                    call("cancel", job_id=ident)
+                    process_registry.wait(a["process"], timeout=8)
+                    raise AssertionError("interrupted turn left job running")
+            elif action == "close":
+                invoke_hook(
+                    "on_session_finalize",
+                    session_id=session,
+                    platform="cli",
+                    reason="shutdown",
+                )
+            else:
+                print(
+                    "kill",
+                    str(process_registry.kill_process(a["process"]))[:220],
+                    flush=True,
+                )
+            result = status(ident, ["cancelled", "cleanup_unverified"])
+            wait_for(lambda: not psutil.pid_exists(pid))
+            (root / "probe").touch()
+            wait_for(lambda: (root / "other.probe").exists())
+            assert not (root / "owned.probe").exists()
+            print(
+                action,
+                "result",
+                result["state"],
+                result["tree_empty"],
+                "control yes, owned gone",
+                flush=True,
+            )
+            if action != "kill":
+                assert result["state"] == "cancelled" and result["tree_empty"]
+            process_registry.wait(a["process"], timeout=8)
+        finally:
+            control.kill()
+            control.wait(5)
+    count = len(prompts)
+    set_config_value("terminal.backend", "ssh")
+    response = call("run")
+    print("nonlocal", str(response)[:180], flush=True)
+    assert "error" in response and len(prompts) == count
+    print("integration OK")
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["fixture"]:
+    exercise()
