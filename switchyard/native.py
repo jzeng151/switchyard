@@ -1,0 +1,173 @@
+"""Windows 10+ only. Attach the job atomically in CreateProcessW, never after launch."""
+
+import ctypes as c
+import msvcrt
+import os
+import subprocess
+from contextlib import ExitStack
+from ctypes import wintypes as w
+
+import win32job as jobs
+
+k = c.WinDLL("kernel32", use_last_error=True)
+PTR = c.c_void_p
+SIZE = c.c_size_t
+JOB_LIST = 0x2000D
+HANDLE_LIST = 0x20002
+EXTENDED_STARTUPINFO_PRESENT = 0x80000
+
+
+class Startup(c.Structure):
+    _fields_ = [
+        ("cb", w.DWORD),
+        ("reserved", w.LPWSTR),
+        ("desktop", w.LPWSTR),
+        ("title", w.LPWSTR),
+        ("geometry", w.DWORD * 7),
+        ("flags", w.DWORD),
+        ("show", w.WORD),
+        ("reserved2", w.WORD),
+        ("bytes", PTR),
+        ("stdin", w.HANDLE),
+        ("stdout", w.HANDLE),
+        ("stderr", w.HANDLE),
+        ("attributes", PTR),
+    ]
+
+
+class Info(c.Structure):
+    _fields_ = [
+        ("process", w.HANDLE),
+        ("thread", w.HANDLE),
+        ("pid", w.DWORD),
+        ("tid", w.DWORD),
+    ]
+
+
+def api(name, result, *args):
+    fn = getattr(k, name)
+    fn.argtypes = list(args)
+    fn.restype = result
+    return fn
+
+
+init = api(
+    "InitializeProcThreadAttributeList", w.BOOL, PTR, w.DWORD, w.DWORD, c.POINTER(SIZE)
+)
+update = api(
+    "UpdateProcThreadAttribute", w.BOOL, PTR, w.DWORD, SIZE, PTR, SIZE, PTR, PTR
+)
+delete = api("DeleteProcThreadAttributeList", None, PTR)
+create = api(
+    "CreateProcessW",
+    w.BOOL,
+    w.LPCWSTR,
+    w.LPWSTR,
+    PTR,
+    PTR,
+    w.BOOL,
+    w.DWORD,
+    PTR,
+    w.LPCWSTR,
+    c.POINTER(Startup),
+    c.POINTER(Info),
+)
+close = api("CloseHandle", w.BOOL, w.HANDLE)
+wait = api("WaitForSingleObject", w.DWORD, w.HANDLE, w.DWORD)
+code = api("GetExitCodeProcess", w.BOOL, w.HANDLE, c.POINTER(w.DWORD))
+
+
+def require(ok):
+    if not ok:
+        raise c.WinError(c.get_last_error())
+
+
+def job_object():
+    job = jobs.CreateJobObject(None, "")
+    limits = jobs.QueryInformationJobObject(job, jobs.JobObjectExtendedLimitInformation)
+    limits["BasicLimitInformation"]["LimitFlags"] = (
+        jobs.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    )
+    jobs.SetInformationJobObject(job, jobs.JobObjectExtendedLimitInformation, limits)
+    return job
+
+
+def active(job):
+    return jobs.QueryInformationJobObject(
+        job, jobs.JobObjectBasicAccountingInformation
+    )["ActiveProcesses"]
+
+
+def launch(job, argv, cwd, out, err):
+    # Dedicated supervisor: only the listed handles cross into the child. The job
+    # handle must never be inherited or kill-on-close will not be effective.
+    with ExitStack() as stack:
+        null = stack.enter_context(open(os.devnull, "rb"))
+        files = (null.fileno(), out, err)
+        for fd in files:
+            os.set_inheritable(fd, True)
+            stack.callback(os.set_inheritable, fd, False)
+        handles = (w.HANDLE * 3)(*(msvcrt.get_osfhandle(fd) for fd in files))
+        group = (w.HANDLE * 1)(int(job))
+        size = SIZE()
+        init(None, 2, 0, c.byref(size))
+        attrs = c.create_string_buffer(size.value)
+        require(init(attrs, 2, 0, c.byref(size)))
+        stack.callback(delete, attrs)
+        for key, value in [(HANDLE_LIST, handles), (JOB_LIST, group)]:
+            require(update(attrs, 0, key, value, c.sizeof(value), None, None))
+        si = Startup(
+            cb=c.sizeof(Startup),
+            flags=subprocess.STARTF_USESTDHANDLES,
+            stdin=handles[0],
+            stdout=handles[1],
+            stderr=handles[2],
+            attributes=c.addressof(attrs),
+        )
+        info = Info()
+        keep = {
+            "SYSTEMROOT",
+            "SYSTEMDRIVE",
+            "WINDIR",
+            "COMSPEC",
+            "PATH",
+            "PATHEXT",
+            "TEMP",
+            "TMP",
+            "NUMBER_OF_PROCESSORS",
+        }
+        block = (
+            "\0".join(
+                f"{a}={b}" for a, b in sorted(os.environ.items()) if a.upper() in keep
+            )
+            + "\0"
+        )
+        flags = (
+            EXTENDED_STARTUPINFO_PRESENT | subprocess.CREATE_NO_WINDOW | 0x400
+        )  # UNICODE_ENVIRONMENT
+        require(
+            create(
+                argv[0],
+                c.create_unicode_buffer(subprocess.list2cmdline(argv)),
+                None,
+                None,
+                True,
+                flags,
+                c.create_unicode_buffer(block),
+                str(cwd),
+                c.byref(si),
+                c.byref(info),
+            )
+        )
+        close(info.thread)
+        return info.process
+
+
+def poll(process, ms):
+    status = wait(process, ms)
+    if status == 258:  # WAIT_TIMEOUT
+        return None
+    require(status == 0)
+    exit_code = w.DWORD()
+    require(code(process, c.byref(exit_code)))
+    return exit_code.value

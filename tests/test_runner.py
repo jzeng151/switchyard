@@ -1,0 +1,300 @@
+"""Use the same supervisor entry point the Hermes adapter invokes."""
+
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+PLUGIN = Path(__file__).resolve().parents[1] / "switchyard"
+
+
+class Runner(unittest.TestCase):
+    def setUp(self):
+        scratch = Path(os.environ["HERMES_HOME"]) / "cache/scratch"
+        scratch.mkdir(parents=True, exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(dir=scratch, prefix="switch yard ")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name)
+        self.root = self.path / "project with spaces"
+        (self.root / "tests").mkdir(parents=True)
+        self.source = self.root / "tests" / "test_task.py"
+        self.job = self.path / "job"
+        self.job.mkdir()
+
+    def start(self, body, timeout=20):
+        self.source.write_text(
+            "import unittest, os, sys, time, subprocess\nfrom pathlib import Path\n"
+            "class Demo(unittest.TestCase):\n    def test_it(self):\n"
+            + "".join("        " + line + "\n" for line in body.splitlines()),
+            encoding="utf8",
+        )
+        self.assertTrue(
+            (PLUGIN / "supervise.py").is_file(),
+            "No managed runner for the unittest recipe",
+        )
+        from switchyard import runner
+
+        self.runtime = runner
+        runner.authorize(self.job, self.root, timeout)
+        self.proc = subprocess.Popen(
+            runner.command(self.job, self.root, timeout),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.addCleanup(self.reap)
+
+    def reap(self):
+        if self.proc.poll() is None:
+            (self.job / "cancel").touch()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.proc.communicate(timeout=6)
+
+    def result(self):
+        out, err = self.proc.communicate(timeout=20)
+        self.assertTrue((self.job / "result.json").exists(), (out, err))
+        return self.runtime.status(self.job)
+
+    def test_unittest_failure_reports_exit_and_both_streams(self):
+        self.start(
+            'print("stdout α", flush=True)\nprint("stderr β",file=sys.stderr)\nself.fail("expected failure")'
+        )
+        r = self.result()
+        self.assertEqual(
+            (r["state"], r["exit_code"], r["tree_empty"]), ("failed", 1, True)
+        )
+        self.assertIn("stdout α", r["stdout"])
+        self.assertIn("stderr β", r["stderr"])
+        self.assertIn("expected failure", r["stderr"])
+
+    def test_large_partial_output_is_bounded_and_labelled(self):
+        self.start(
+            'os.write(1,b"a"*300000+"OUT終".encode())\nos.write(2,b"b"*300000+"ERR完".encode())\nos._exit(7)'
+        )
+        r = self.result()
+        self.assertEqual(r["exit_code"], 7)
+        for key, marker in [("stdout", "OUT終"), ("stderr", "ERR完")]:
+            self.assertLessEqual(len(r[key]), 65536)
+            self.assertTrue(r[key].endswith(marker))
+            self.assertTrue(r[key + "_truncated"])
+        self.assertTrue(r["output_complete"])
+
+    def until(self, condition, seconds=8):
+        end = time.monotonic() + seconds
+        while not condition():
+            if time.monotonic() >= end:
+                self.fail("event not observed")
+            time.sleep(0.02)
+
+    def tree(self, ending="cancel"):
+        import psutil
+
+        # Subprocesses have a second independent timeout even if the runner is broken.
+        worker = """import os,sys,time
+from pathlib import Path
+p=Path(sys.argv[1]); p.with_suffix('.pid').write_text(str(os.getpid()))
+end=time.monotonic()+15
+while time.monotonic()<end:
+ for key in ['ready','probe']:
+  if Path(key).exists():p.with_suffix('.'+key).touch()
+ time.sleep(.02)
+"""
+        (self.root / "worker.py").write_text(worker)
+        control = subprocess.Popen(
+            [sys.executable, "-I", "worker.py", "other"], cwd=self.root
+        )
+        self.addCleanup(control.wait, 5)
+        self.addCleanup(control.kill)
+        (self.root / "ready").touch()
+        (self.root / "parent.py").write_text(
+            'import subprocess,sys\nsubprocess.run([sys.executable,"-I","worker.py","owned"],check=True)'
+        )
+        body = 'child=subprocess.Popen([sys.executable,"-I","parent.py"])\n'
+        if ending == "leftover":
+            body += (
+                'while not Path("owned.ready").exists(): time.sleep(.01)\nos._exit(0)'
+            )
+        else:
+            body += "child.wait()"
+        self.start(body, 4 if ending == "timeout" else 22)
+        self.until(
+            lambda: all(
+                (self.root / (k + ".ready")).exists() for k in ["other", "owned"]
+            )
+        )
+        pid = int((self.root / "owned.pid").read_text())
+        self.assertTrue(psutil.pid_exists(pid))
+        return pid
+
+    def assert_stopped(self, pid):
+        import psutil
+
+        (self.root / "probe").touch()
+        self.until(lambda: (self.root / "other.probe").exists())
+        self.assertFalse((self.root / "owned.probe").exists())
+        self.assertFalse(psutil.pid_exists(pid))
+
+    def test_cancel_tree_not_control(self):
+        pid = self.tree()
+        (self.job / "cancel").touch()
+        self.until(lambda: self.proc.poll() is not None, 4)
+        r = self.result()
+        self.assertEqual(r["state"], "cancelled")
+        self.assertTrue(r["tree_empty"])
+        self.assert_stopped(pid)
+
+    def test_leftover_after_clean_root(self):
+        pid = self.tree("leftover")
+        r = self.result()
+        self.assertEqual((r["exit_code"], r["state"]), (0, "succeeded"))
+        self.assertTrue(r["leftovers_ended"] and r["tree_empty"])
+        self.assert_stopped(pid)
+
+    def start_survivor(self, timeout=12, near_deadline=False):
+        # Hold a child past a successful root exit. Wait for the actual root PID
+        # to disappear before cancelling; don't race a sleeping parent.
+        import psutil
+
+        self.start(
+            "import psutil\n"
+            'Path("root.pid").write_text(str(os.getpid()))\n'
+            'child=subprocess.Popen([sys.executable,"-I","-c",'
+            "\"import time,pathlib;pathlib.Path('awake').touch();time.sleep(10)\"])\n"
+            'Path("child.pid").write_text(str(child.pid))\n'
+            'while not Path("awake").exists(): time.sleep(.01)\n'
+            + (
+                f"time.sleep(max(0, psutil.Process().create_time()+{timeout}-.25-time.time()))\n"
+                if near_deadline
+                else ""
+            )
+            + "os._exit(0)",
+            timeout,
+        )
+        self.until(lambda: (self.root / "awake").exists())
+        pid = int((self.root / "root.pid").read_text())
+        child = int((self.root / "child.pid").read_text())
+        self.until(lambda: not psutil.pid_exists(pid))
+        self.assertTrue(psutil.pid_exists(child))
+        return child
+
+    def test_cancel_after_root_exit(self):
+        import psutil
+
+        child = self.start_survivor()
+        (self.job / "cancel").touch()
+        self.assertEqual(self.runtime.status(self.job)["state"], "stopping")
+        result = self.result()
+        self.assertEqual((result["state"], result["exit_code"]), ("cancelled", 0))
+        self.assertEqual(self.proc.returncode, 130)
+        self.assertTrue(result["tree_empty"])
+        self.assertFalse(psutil.pid_exists(child))
+
+    def test_deadline_during_descendant_grace(self):
+        import psutil
+
+        child = self.start_survivor(timeout=3, near_deadline=True)
+        result = self.result()
+        self.assertEqual((result["state"], result["exit_code"]), ("timed_out", 0))
+        self.assertEqual(self.proc.returncode, 124)
+        self.assertTrue(result["tree_empty"])
+        self.assertFalse(psutil.pid_exists(child))
+
+    def test_timeout_stops_descendants_not_short_wait(self):
+        pid = self.tree("timeout")
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.proc.wait(0.05)
+        self.assertIsNone(self.proc.poll())
+        self.until(lambda: self.proc.poll() is not None, 7)
+        r = self.result()
+        self.assertEqual(r["state"], "timed_out")
+        self.assertTrue(r["tree_empty"])
+        self.assert_stopped(pid)
+
+    def test_supervisor_loss_is_not_a_completed_run(self):
+        import psutil
+
+        pid = self.tree()
+        self.proc.kill()
+        self.proc.wait(timeout=5)
+        self.until(lambda: not psutil.pid_exists(pid))
+        self.assert_stopped(pid)
+        self.assertEqual(self.runtime.status(self.job)["state"], "cleanup_unverified")
+
+    def test_input_changes_and_live_logs(self):
+        self.start(
+            'print("ready",flush=True)\nPath("started").touch()\nwhile not Path("done").exists(): time.sleep(.03)'
+        )
+        self.until(lambda: (self.root / "started").exists())
+        self.source.write_text("# edited", encoding="utf8")
+        self.until(
+            lambda: "ready" in self.runtime.status(self.job).get("stdout", ""), 2
+        )
+        (self.root / "done").touch()
+        r = self.result()
+        self.assertEqual(r["state"], "succeeded")
+        self.assertEqual(r["inputs"], "changed")
+
+    def test_cancellation_before_launch_never_executes(self):
+        (self.job / "cancel").touch()
+        self.start('Path("ran").touch()')
+        r = self.result()
+        self.assertFalse((self.root / "ran").exists())
+        self.assertEqual(r["state"], "cancelled")
+        self.assertIsNone(r["exit_code"])
+
+    def test_failed_job_assignment_cannot_start_code(self):
+        from switchyard import native
+
+        with open(os.devnull, "wb") as f, open(os.devnull, "wb") as g:
+            with self.assertRaises(OSError):
+                native.launch(
+                    0,
+                    [sys.executable, "-I", "-c", 'open("ran","w").close()'],
+                    self.root,
+                    f.fileno(),
+                    g.fileno(),
+                )
+        self.assertFalse((self.root / "ran").exists())
+
+    def test_stale_or_mismatched_approval(self):
+        import json
+
+        from switchyard import runner
+
+        grant = self.job / "grant.json"
+        (self.root / "tests/test_bad.py").write_text(
+            'from pathlib import Path\nPath("ran").touch()'
+        )
+        runner.authorize(self.job, self.root, 20)
+
+        def denied(seconds):
+            p = subprocess.run(
+                runner.command(self.job, self.root, seconds),
+                capture_output=True,
+                timeout=6,
+            )
+            self.assertNotEqual(p.returncode, 0)
+            self.assertFalse((self.root / "ran").exists())
+
+        denied(21)
+        grant.write_text(
+            json.dumps(dict(json.loads(grant.read_text()), issued=time.time() - 120))
+        )
+        denied(20)
+
+    def test_missing_project_cannot_run_other_tests(self):
+        from switchyard import runner
+
+        runner.authorize(self.job, self.root, 5)
+        (self.root / "tests").rmdir()
+        p = subprocess.run(
+            runner.command(self.job, self.root, 5), capture_output=True, timeout=8
+        )
+        self.assertNotEqual(p.returncode, 0)
+        self.assertFalse((self.job / "owner").exists())
