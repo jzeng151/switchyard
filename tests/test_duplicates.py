@@ -240,6 +240,12 @@ class Duplicates(unittest.TestCase):
             scan.assert_not_called()
         with patch.object(time, "time", return_value=time.time() + 61):
             self.assertEqual(hints().recent, [])
+        grant_path = job / "grant.json"
+        grant = json.loads(grant_path.read_bytes())
+        runner.publish(grant_path, {**grant, "issued": 10**400})
+        self.assertEqual(hints().recent, [])
+        runner.publish(grant_path, grant)
+        self.assertEqual(hints().recent, [job.name])
         for name in ("cancel", "result.json", "live.json", "owner"):
             (job / name).touch()
             self.assertEqual(hints().recent, [], name)
