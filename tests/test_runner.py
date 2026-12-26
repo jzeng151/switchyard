@@ -109,6 +109,7 @@ class Runner(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         result = runner.status(self.job)
         self.assertEqual(result["state"], "approval_changed")
+        self.assertNotIn("metrics", result)
         self.assertIsNone(result["exit_code"])
         self.assertTrue(result["tree_empty"])
 
@@ -140,6 +141,83 @@ class Runner(unittest.TestCase):
         self.assertEqual(p.returncode, 0, runner.status(retry))
         self.assertEqual((self.root / "ran").read_text(), "yes")
 
+    def test_finished_metrics_include_exited_worker(self):
+        (self.root / "busy.py").write_text(
+            "import time\n"
+            "memory = bytearray(48 * 1024 * 1024)\n"
+            "end = time.process_time() + .25\n"
+            "while time.process_time() < end: pass\n"
+        )
+        before = time.time()
+        self.start('subprocess.run([sys.executable, "-I", "busy.py"], check=True)')
+        result = self.result()
+        self.assertEqual(result["state"], "succeeded")
+        self.assertIn("metrics", result)
+        m = result["metrics"]
+        self.assertLessEqual(before, m["started_at_unix_s"])
+        self.assertLess(m["started_at_unix_s"], m["finished_at_unix_s"])
+        self.assertLessEqual(m["finished_at_unix_s"], time.time())
+        self.assertGreater(m["elapsed_seconds"], 0.15)
+        self.assertLessEqual(m["elapsed_seconds"], time.time() - before + 0.05)
+        self.assertGreaterEqual(m["total_processes"], 2)
+        self.assertGreaterEqual(m["peak_commit_bytes"], 48 * 1024 * 1024)
+        self.assertGreater(m["cpu_seconds"], 0.2)
+        self.assertLess(m["cpu_seconds"], m["elapsed_seconds"] * 3)
+        self.assertEqual(self.runtime.status(self.job)["metrics"], m)
+
+    def test_unavailable_peak_does_not_replace_workload_failure(self):
+        from unittest.mock import patch
+
+        from switchyard import runner, supervise
+
+        jobs = supervise.native.jobs
+        query = jobs.QueryInformationJobObject
+
+        def unavailable(job, kind):
+            info = query(job, kind)
+            # Setting kill-on-close still needs the limit structure, not the peak.
+            if (
+                kind == jobs.JobObjectExtendedLimitInformation
+                and info["PeakJobMemoryUsed"]
+            ):
+                raise OSError("peak unavailable")
+            return info
+
+        self.source.write_text("import os\nos._exit(7)\n")
+        with patch.object(jobs, "QueryInformationJobObject", unavailable):
+            result = supervise.execute(
+                self.job, self.root, 10, runner.resolve(self.root)
+            )
+        self.assertEqual((result["state"], result["exit_code"]), ("failed", 7))
+        self.assertTrue(result["tree_empty"] and result["output_complete"])
+        self.assertIsNone(result["metrics"]["peak_commit_bytes"])
+        self.assertGreaterEqual(result["metrics"]["total_processes"], 1)
+
+    def test_empty_job_counters_are_zero_not_unknown(self):
+        from switchyard import native
+
+        job = native.job_object()
+        self.addCleanup(job.Close)
+        self.assertEqual(
+            native.accounting(job),
+            {"cpu_seconds": 0, "total_processes": 0, "peak_commit_bytes": 0},
+        )
+
+    def test_old_result_needs_no_metrics_or_migration(self):
+        from switchyard import runner
+
+        old = {"state": "failed", "exit_code": 7, "tree_empty": True}
+        runner.publish(self.job / "result.json", old)
+        self.assertEqual(runner.status(self.job), old)
+
+    def assert_final_metrics(self, result, processes):
+        m = result["metrics"]
+        self.assertGreaterEqual(m["total_processes"], processes)
+        self.assertGreater(m["peak_commit_bytes"], 0)
+        self.assertGreaterEqual(m["cpu_seconds"], 0)
+        self.assertGreater(m["elapsed_seconds"], 0)
+        self.assertGreater(m["finished_at_unix_s"], m["started_at_unix_s"])
+
     def test_unittest_failure_reports_exit_and_both_streams(self):
         self.start(
             'print("stdout α", flush=True)\nprint("stderr β",file=sys.stderr)\nself.fail("expected failure")'
@@ -151,6 +229,7 @@ class Runner(unittest.TestCase):
         self.assertIn("stdout α", r["stdout"])
         self.assertIn("stderr β", r["stderr"])
         self.assertIn("expected failure", r["stderr"])
+        self.assert_final_metrics(r, 1)
 
     def test_large_partial_output_is_bounded_and_labelled(self):
         self.start(
@@ -219,6 +298,50 @@ while time.monotonic()<end:
         self.assertFalse((self.root / "owned.probe").exists())
         self.assertFalse(psutil.pid_exists(pid))
 
+    def test_live_snapshot_sharing_conflicts_do_not_delay_cancel_checks(self):
+        from unittest.mock import patch
+
+        from switchyard import runner
+
+        path = self.job / "live.json"
+        runner.publish(path, {"stdout": "old"}, durable=False)
+        with (
+            path.open(),
+            patch("time.sleep") as sleep,
+            self.assertRaises(PermissionError),
+        ):
+            runner.publish(path, {"stdout": "new"}, durable=False)
+        sleep.assert_not_called()
+        self.assertEqual(runner.status(self.job)["stdout"], "old")
+
+    def test_silent_run_overlaps_a_second_run(self):
+        self.start(
+            'if not Path("held").exists():\n'
+            '    Path("held").touch()\n'
+            '    while not Path("release").exists(): time.sleep(.02)'
+        )
+        self.until(lambda: (self.root / "held").exists())
+        self.until(lambda: "metrics" in self.runtime.status(self.job), 3)
+        live = self.runtime.status(self.job)["metrics"]
+        self.assertIsNone(live["finished_at_unix_s"])
+        self.assertGreaterEqual(live["total_processes"], 1)
+        second = self.path / "second"
+        second.mkdir()
+        self.runtime.authorize(second, self.root, 10)
+        subprocess.run(
+            self.runtime.command(second, self.root, 10),
+            timeout=12,
+            capture_output=True,
+            check=True,
+        )
+        inner = self.runtime.status(second)["metrics"]
+        (self.root / "release").touch()
+        outer = self.result()["metrics"]
+        self.assertEqual(live["started_at_unix_s"], outer["started_at_unix_s"])
+        self.assertGreater(outer["elapsed_seconds"], live["elapsed_seconds"])
+        self.assertLess(outer["started_at_unix_s"], inner["started_at_unix_s"])
+        self.assertGreater(outer["finished_at_unix_s"], inner["finished_at_unix_s"])
+
     def test_cancel_tree_not_control(self):
         pid = self.tree()
         (self.job / "cancel").touch()
@@ -226,6 +349,7 @@ while time.monotonic()<end:
         r = self.result()
         self.assertEqual(r["state"], "cancelled")
         self.assertTrue(r["tree_empty"])
+        self.assert_final_metrics(r, 3)
         self.assert_stopped(pid)
 
     def test_leftover_after_clean_root(self):
@@ -233,6 +357,7 @@ while time.monotonic()<end:
         r = self.result()
         self.assertEqual((r["exit_code"], r["state"]), (0, "succeeded"))
         self.assertTrue(r["leftovers_ended"] and r["tree_empty"])
+        self.assert_final_metrics(r, 3)
         self.assert_stopped(pid)
 
     def start_survivor(self, timeout=12, near_deadline=False):
@@ -293,6 +418,8 @@ while time.monotonic()<end:
         r = self.result()
         self.assertEqual(r["state"], "timed_out")
         self.assertTrue(r["tree_empty"])
+        self.assert_final_metrics(r, 3)
+        self.assertGreaterEqual(r["metrics"]["elapsed_seconds"], 4)
         self.assert_stopped(pid)
 
     def test_supervisor_loss_is_not_a_completed_run(self):
@@ -303,7 +430,9 @@ while time.monotonic()<end:
         self.proc.wait(timeout=5)
         self.until(lambda: not psutil.pid_exists(pid))
         self.assert_stopped(pid)
-        self.assertEqual(self.runtime.status(self.job)["state"], "cleanup_unverified")
+        r = self.runtime.status(self.job)
+        self.assertEqual(r["state"], "cleanup_unverified")
+        self.assertIsNone(r.get("metrics", {}).get("finished_at_unix_s"))
 
     def test_input_changes_and_live_logs(self):
         self.start(
@@ -325,6 +454,7 @@ while time.monotonic()<end:
         r = self.result()
         self.assertFalse((self.root / "ran").exists())
         self.assertEqual(r["state"], "cancelled")
+        self.assertNotIn("metrics", r)
         self.assertIsNone(r["exit_code"])
 
     def test_failed_job_assignment_cannot_start_code(self):

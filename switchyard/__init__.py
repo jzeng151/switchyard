@@ -178,7 +178,7 @@ def owned(call, job_id):
 
 @plugin.tool
 def switchyard_status(call: ToolCall, job_id: str):
-    """Read the latest state, input evidence and cleanup result for a job in this session."""
+    """Read state, resource metrics, input evidence and cleanup for a job in this session."""
     job = owned(call, job_id)
     if not job:
         return {"error": "Unknown job"}

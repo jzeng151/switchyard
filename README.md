@@ -23,6 +23,17 @@ For only the end-to-end Hermes exercise: `python -B -X utf8 -m unittest tests.te
 
 A dedicated Windows supervisor uses `PROC_THREAD_ATTRIBUTE_JOB_LIST` to attach the workload during `CreateProcessW`, passes only stdin/stdout/stderr handles, and keeps the kill-on-close job handle outside the workload. It never enumerates and kills by process name. If the root exits with active workers it allows a short grace period before terminating leftovers, preserving the root code and recording cleanup. If the supervisor itself dies the job handle closing is a backstop; missing durable evidence is reported conservatively. A held execution lease is distinct from a completed result. The execution limit and Cancel stay active during the grace period. The supervisor reports 124 for timeout or 130 for cancellation even if the original test process exited zero; status preserves the original code separately. An incomplete capture or unverified shutdown returns 125. Check the job result before interpreting a completion event.
 
+## Read a run’s resource use
+
+`switchyard_status(job_id)` includes `metrics` for the owned Windows Job Object, not the supervisor or other jobs. Live snapshots are best effort. The supervisor saves and prints a final sample after tree shutdown, including failures, timeouts and cancellations.
+
+- `elapsed_seconds`: monotonic time from launch through the last tree check, including descendant cleanup but not approval, input scans or final log draining. This is not CPU time or a measure of time spent waiting for a model.
+- `cpu_seconds`: [user plus kernel time](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_accounting_information) across the tree, including exited workers (10 million ticks per second). Parallel work can exceed elapsed time. `total_processes` counts all processes associated over the run, not simultaneous workers.
+- `peak_commit_bytes`: [PeakJobMemoryUsed](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_extended_limit_information), the job-wide high-water mark of committed memory, not resident RAM or a sum of individual peaks.
+- `started_at_unix_s` and `finished_at_unix_s`: UTC Unix seconds. Compare two completed runs in this session: an overlap is indicated when the later start precedes the earlier finish. These are supervisor observations; allow for polling, clock changes and system sleep. Overlap alone does not prove contention.
+
+Zero is measured; `null` means unavailable. A missing finish means a partial sample, including a last live snapshot after supervisor loss. Older records and jobs stopped before launch may have no `metrics`. Use state and `tree_empty`, not counters, to judge completion.
+
 ## Choose one recipe
 
 The operator sets `plugins.entries.switchyard.settings.recipe`, not the agent. For Node recipes, also set `plugins.entries.switchyard.settings.node_executable` to a trusted absolute path, e.g. `C:/Program Files/nodejs/node.exe`. The selected root must have `package.json` and already-installed dependencies. Use a stable, standalone checkout, not a workspace package or a junction to another directory. No downloads or installation by the runner. A direct CLI must be a regular local file at the path shown; symlink-based installs are unsupported. The integration suite itself requires Node with its bundled npm on PATH in addition to the Python prerequisites.

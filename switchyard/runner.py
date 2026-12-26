@@ -136,7 +136,8 @@ def publish(path, data, *, durable=True):
                 os.replace(tmp, path)
                 return
             except PermissionError:
-                if attempt == 7:
+                # Live snapshots can wait for the next tick, not block Stop.
+                if not durable or attempt == 7:
                     raise
                 time.sleep(0.01)
     finally:
