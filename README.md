@@ -1,10 +1,10 @@
-# Switchyard · Windows runner 0.3.0
+# Switchyard · Windows runner 0.3.2
 
 Development build for **one trusted local Hermes profile and one project**, not a queue. Run the isolated test below before considering a pilot. It does not install anything into your profile. Do not point it at untrusted code: all recipes execute project code under your Windows account. Job Objects manage lifetime, not security isolation.
 
 ## Try it without enabling it
 
-Use a native Windows Hermes Python environment with `hermes_sdk`, `pywin32` (runner) and `psutil` (tests). Reference runtime: Hermes 1.1.0, Python 3.14.9, pywin32 311, Windows 11 x64, Git Bash terminal. From this folder with an active `HERMES_HOME`:
+Use a native Windows Hermes Python environment with `hermes_sdk` and `psutil` (tests). The supervisor uses Python’s standard library to call Windows Job Object APIs directly. It does not need `pywin32`, even if the gateway launches a different Python from the terminal. Reference runtime: Hermes 1.1.1, Python 3.14.9, Windows 11 x64, Git Bash terminal. From this folder with an active `HERMES_HOME`:
 
 ```bash
 python -B -X utf8 -m unittest discover -s tests -v
@@ -19,9 +19,20 @@ For only the end-to-end Hermes exercise: `python -B -X utf8 -m unittest tests.te
 `switchyard_run` has no command parameter. Only the operator-configured project is eligible. It requests a fresh decision identifying the full interpreter, flags, worktree and limit. The default recipe is `python -I -B -X utf8 -m unittest discover -s tests`. Use an ordinary project whose tests can run with this isolated interpreter; it does not activate project virtual environments or install dependencies. Non-local backends and missing terminal grants are refused. The plugin expects an interactive approval-capable surface with an actual approval event. If the host silently skips approvals it will not authorize test execution. Choose **once** when prompted; any remembered approval is specific to that single submission.
 
 - `switchyard_run()` requests a finite background terminal process and returns a job ID plus a Hermes process ID. A launch receipt is not success. New requests start separately, not in a queue. Do not resubmit to check progress.
-- `switchyard_status(job_id)` reads execution state, exit code, output completeness, cleanup and input evidence. `starting`, `running` and `stopping` are not final. `cleanup_unverified` means do not assume success or retry automatically. Inspect the isolated process and activity before intervening. For Python, input samples cover relative names and bytes of Python files under `tests`, not all application code. See the Node scope below.
+- `switchyard_status(job_id)` reads execution state, exit code, output completeness, cleanup and input evidence. `starting`, `running` and `stopping` are not final. The 60-second startup window starts at approval, not when you received the prompt. A supervisor that has already lost its lock gets no grace period. `cleanup_unverified` means do not assume success or retry automatically. Inspect the isolated process and activity before intervening. For Python, input samples cover relative names and bytes of Python files under `tests`, not all application code. See the Node scope below.
 - `switchyard_logs(job_id)` reads the last 64 KiB of each stream, decoded as UTF-8 with replacement and passed through Hermes redaction. `stdout_truncated` and `stderr_truncated` on logs and status are separate from pipe EOF (`output_complete`). Redaction cannot guarantee secret removal. Use non-sensitive tests. Raw bounded tails and run metadata stay on disk in the profile's `plugin-data/switchyard/jobs` directory until manually removed. Do not share that folder. Never remove an active job directory.
 - `switchyard_cancel(job_id)` requests tree termination, not a graceful save. Check status for `tree_empty` and `cancelled`. Only the same session can inspect or cancel through these tools; the operating system account itself can read its files. A routed Stop event cancels matching session-key jobs. An interrupted turn-end event or finalization cancels matching session IDs. Normal turn completion does not cancel background work. When no active turn is available to interrupt, use `switchyard_cancel`. An idle window close without a session event is not a cancellation signal.
+
+### When a check cannot start
+
+`startup_failed` means the workload never started. Check `error` in status or the startup diagnostic in Desktop and the `stderr` tail. There is no workload exit code, output capture or resource sample.
+
+- If the approved project moves before launch, Hermes can refuse the working directory before starting the supervisor. When Hermes explicitly confirms it did not run the command and Switchyard consumes the matching approval, `switchyard_run` returns the error and job ID without a process ID.
+- If the supervisor starts but finds a missing, redirected or replaced project or `unittest` tests directory, it reports the failure and exits 125. Other causes include a missing Windows runner, Job Object setup failure or Windows rejecting process creation.
+
+Restoring the directory does not reactivate the approval. Correct the reported problem and request a new run. A missing launch reply alone is not evidence that nothing ran.
+
+If the interpreter itself cannot start, the supervisor dies, or no trustworthy result can be saved, Switchyard cannot infer that nothing ran. Check the Hermes process output using the launch receipt’s `process` ID. The distinction from `cleanup_unverified` matters: do not assume the tree is empty in that state.
 
 A dedicated Windows supervisor uses `PROC_THREAD_ATTRIBUTE_JOB_LIST` to attach the workload during `CreateProcessW`, passes only stdin/stdout/stderr handles, and keeps the kill-on-close job handle outside the workload. It never enumerates and kills by process name. If the root exits with active workers it allows a short grace period before terminating leftovers, preserving the root code and recording cleanup. If the supervisor itself dies the job handle closing is a backstop; missing durable evidence is reported conservatively. A held execution lease is distinct from a completed result. The execution limit and Cancel stay active during the grace period. The supervisor reports 124 for timeout or 130 for cancellation even if the original test process exited zero; status preserves the original code separately. An incomplete capture or unverified shutdown returns 125. Check the job result before interpreting a completion event.
 
@@ -81,7 +92,7 @@ Node jobs receive `CI=1`, the configured Node directory first on PATH and `PLAYW
 
 The launcher compares project identity, arguments, recipe, timeout and, for Node, package.json bytes, CLI entry bytes and Node file metadata. It rechecks immediately before launch. A changed selection requires a fresh decision. `approval_changed` means the runner rejected the changed input without starting it. Never edit the approved scripts, toolchain or dependencies while a run starts or executes. The runner does not hold a filesystem lock or pin every transitive input. Windows checks a directory identity, not a project sandbox.
 
-Node input fingerprints cover JS/TS (including JSX/TSX, MJS/CJS, MTS/CTS), HTML, CSS, JSON, Svelte and Vue files under the project except `.git`, `node_modules`, `dist`, `build`, `.next`, `coverage`, `test-results` and `playwright-report`. Unknown for oversized samples (over 32 MB), unreadable paths or detected redirects. A match is not a release gate. Output snapshots are best effort, roughly every 400 ms; ask for logs after the completion notice for final tails.
+Node input fingerprints cover JS/TS (including JSX/TSX, MJS/CJS, MTS/CTS), HTML, CSS, JSON, Svelte and Vue files under the project except `.git`, `node_modules`, `dist`, `build`, `.next`, `coverage`, `test-results` and `playwright-report`. Switchyard streams the full contents in chunks of at most 256 KiB per read. The total limit is 256 MB for Node and 32 MB for Python (decimal). Larger samples, unreadable paths, detected redirects or a detected size change while reading return `unknown`, never a partial match. A match is not a release gate. Output snapshots are best effort, roughly every 400 ms; ask for logs after the completion notice for final tails.
 
 ## Manual pilot (not part of the isolated test)
 

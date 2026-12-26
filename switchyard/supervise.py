@@ -1,6 +1,7 @@
 """Dedicated finite Windows supervisor. Run with Python -I -B."""
 
 import os
+import re
 import sys
 import threading
 import time
@@ -8,10 +9,17 @@ from contextlib import ExitStack, suppress
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import duplicates
-import native
 import runner
-from inputs import compare, fingerprint
+
+# Do not spend the interval after the final approval check importing DLLs.
+# Report a binding failure only once we hold a valid job's exclusive lease.
+try:
+    if __package__:
+        from . import native
+    else:
+        import native
+except Exception:
+    native = None
 
 
 class Tail:
@@ -65,9 +73,7 @@ def watch_tree(job, tree, proc, deadline, out, err, measure):
             reason = "cancelled" if cancel else "timed_out" if expired else None
             leftovers = rc is not None and bool(remaining)
             if remaining:
-                native.jobs.TerminateJobObject(
-                    tree, 124 if reason == "timed_out" else 130
-                )
+                native.terminate(tree, 124 if reason == "timed_out" else 130)
             if rc is None:
                 rc = native.poll(proc, 2500)
             # This budget only verifies termination. It never extends execution.
@@ -88,16 +94,45 @@ def watch_tree(job, tree, proc, deadline, out, err, measure):
         time.sleep(max(0, min(0.01 if grace_end else 0.03, until - time.monotonic())))
 
 
+def startup_failure(message):
+    # Only for failures known to precede process creation. Never put exception
+    # text, command arguments or local paths into a user-visible diagnostic.
+    return dict(
+        state="startup_failed",
+        error=message,
+        stderr=message,
+        exit_code=None,
+        tree_empty=True,
+        output_complete=False,
+        inputs_before_launch="unknown",
+        inputs="unknown",
+    )
+
+
 def execute(job, root, timeout, plan, *, evidence=None):
     with ExitStack() as stack:
-        tree = native.job_object()
-        stack.callback(tree.Close)
+        if native is None:
+            return startup_failure(
+                "Could not load the Windows runner. Check the Switchyard installation."
+            )
+        try:
+            tree = native.job_object()
+        except OSError:
+            return startup_failure(
+                "Windows could not create a managed job. Check Job Object support."
+            )
+        stack.callback(native.close, tree)
         with ExitStack() as writers:
             out, err = Tail(writers), Tail(writers)
             started_at = time.time()
             started = time.monotonic()
             deadline = started + timeout
-            proc = native.launch(tree, plan.argv, root, out.w, err.w)
+            try:
+                proc = native.launch(tree, plan.argv, root, out.w, err.w)
+            except native.ProcessCreationError as exc:
+                return startup_failure(
+                    f"Windows error {exc.errno} starting the check. Verify the executable and project."
+                )
             stack.callback(native.close, proc)
 
         def measure(*, finished=False):
@@ -147,7 +182,7 @@ def approved_recipe(job, root, timeout, name, executable, grant):
             runner.worktree_identity(root, name) == grant["identity"]
             and runner.command(job, root, timeout, plan) == grant["command"]
             and grant["evidence"] == plan.evidence
-            and 0 <= time.time() - grant["issued"] <= 60
+            and runner.grant_is_current(grant)
         ):
             return plan
     except (ValueError, OSError, KeyError, TypeError):
@@ -155,66 +190,128 @@ def approved_recipe(job, root, timeout, name, executable, grant):
     return None
 
 
+def run_check(job, root, timeout, name, grant):
+    # Only the lease holder may report a changed worktree. Never sample it.
+    try:
+        identity = runner.worktree_identity(root, name)
+    except (OSError, ValueError, RuntimeError):
+        identity = None
+    if identity != grant["identity"]:
+        return startup_failure(
+            "The approved project or tests directory is missing, redirected or replaced. "
+            "Check the directories and request a new run."
+        )
+
+    # Load the workload helpers only after validating the grant and taking
+    # the exclusive lease so import failures can produce a durable result.
+    try:
+        import duplicates
+        from inputs import compare, fingerprint
+    except Exception:
+        return startup_failure(
+            "Could not load the input checks. Check the Switchyard installation."
+        )
+
+    start = fingerprint(root, name)
+    if (job / "cancel").exists():
+        result = dict(
+            state="cancelled", tree_empty=True, exit_code=None, output_complete=True
+        )
+    else:
+        try:
+            evidence = duplicates.evidence(job, grant, start)
+            plan = approved_recipe(job, root, timeout, name, sys.argv[6], grant)
+            if plan is None:
+                result = dict(
+                    state="approval_changed",
+                    tree_empty=True,
+                    exit_code=None,
+                    output_complete=True,
+                )
+            else:
+                result = execute(job, root, timeout, plan, evidence=evidence)
+        except Exception as exc:
+            result = dict(
+                state="cleanup_unverified",
+                error=str(exc),
+                tree_empty=None,
+                exit_code=None,
+                output_complete=False,
+            )
+    if "metrics" in result:
+        end = fingerprint(root, name)
+    else:
+        # No verified execution interval, e.g. cancelled before launch.
+        start = end = None
+    result.update(
+        start_fingerprint=start,
+        end_fingerprint=end,
+        inputs_before_launch=compare(grant.get("approval_fingerprint"), start),
+        inputs=compare(start, end),
+    )
+    return result
+
+
+def matches_grant(grant, job, root, timeout, name):
+    # Check the envelope without resolving a recipe against an unverified root.
+    if not runner.grant_is_current(grant) or not 1 <= timeout <= 3600:
+        return False
+    command = grant["command"]
+    prefix = runner.command(job, root, timeout, runner.Recipe(name, ()))
+    identity = grant["identity"]
+    sample = grant["approval_fingerprint"]
+    if (
+        not root.is_absolute()
+        or root.drive.startswith("\\\\")
+        or not isinstance(identity, list)
+        or len(identity) != (2 if name == "unittest" else 1)
+        or not all(
+            isinstance(pair, list)
+            and len(pair) == 2
+            and all(type(n) is int and n >= 0 for n in pair)
+            for pair in identity
+        )
+        or (sample is not None and not re.fullmatch("[0-9a-f]{64}", sample))
+        or not isinstance(command, list)
+        or not all(isinstance(s, str) and s for s in command)
+        or command[: len(prefix)] != prefix
+        or [s.replace("\\", "/") for s in sys.orig_argv]
+        != [s.replace("\\", "/") for s in command]
+    ):
+        return False
+    args = command[len(prefix) :]
+    if name == "unittest":
+        return args == runner.recipe() and grant["evidence"] == ""
+    return (
+        name in ("vitest", "playwright", "npm-test", "npm-build")
+        and len(args) == (9 if name.startswith("npm-") else 4)
+        and Path(args[0]).is_absolute()
+        and Path(args[0]).name.lower() == "node.exe"
+        and Path(args[1]).is_absolute()
+        and re.fullmatch("[0-9a-f]{64}", grant["evidence"]) is not None
+    )
+
+
 def main():
-    job, root = map(Path, sys.argv[1:3])
-    timeout = int(sys.argv[3])
     import json
     import msvcrt
 
     try:
-        grant = json.loads((job / "grant.json").read_text())
+        job, root = map(Path, sys.argv[1:3])
+        timeout = int(sys.argv[3])
         name = sys.argv[4]
-        expected = grant["command"]
-        if (
-            not 1 <= timeout <= 3600
-            or not 0 <= time.time() - grant["issued"] <= 60
-            or grant["identity"] != runner.worktree_identity(root, name)
-            or [s.replace("\\", "/") for s in sys.argv[1:]]
-            != [s.replace("\\", "/") for s in expected[4:]]
-        ):
+        grant = runner.read_metadata(job / "grant.json")
+        if not matches_grant(grant, job, root, timeout, name):
             return 64
-    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        if (job / "result.json").exists():
+            return 64
+        owner = (job / "owner").open("x+b")
+    except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
         return 64
-    with (job / "owner").open("x+b") as owner:
+    with owner:
         msvcrt.locking(owner.fileno(), msvcrt.LK_NBLCK, 1)
-        start = fingerprint(root, name)
-        if (job / "cancel").exists():
-            result = dict(
-                state="cancelled", tree_empty=True, exit_code=None, output_complete=True
-            )
-        else:
-            try:
-                evidence = duplicates.evidence(job, grant, start)
-                plan = approved_recipe(job, root, timeout, name, sys.argv[6], grant)
-                if plan is None:
-                    result = dict(
-                        state="approval_changed",
-                        tree_empty=True,
-                        exit_code=None,
-                        output_complete=True,
-                    )
-                else:
-                    result = execute(job, root, timeout, plan, evidence=evidence)
-            except Exception as exc:
-                result = dict(
-                    state="cleanup_unverified",
-                    error=str(exc),
-                    tree_empty=None,
-                    exit_code=None,
-                    output_complete=False,
-                )
-        if "metrics" in result:
-            end = fingerprint(root, name)
-        else:
-            # No verified execution interval, e.g. cancelled before launch.
-            start = end = None
-        result.update(
-            recipe=name,
-            start_fingerprint=start,
-            end_fingerprint=end,
-            inputs_before_launch=compare(grant.get("approval_fingerprint"), start),
-            inputs=compare(start, end),
-        )
+        result = run_check(job, root, timeout, name, grant)
+        result["recipe"] = name
         runner.publish(job / "result.json", result)
     print(
         "Switchyard",
@@ -234,6 +331,9 @@ def main():
         "metrics:",
         json.dumps(result.get("metrics")),
     )
+    if result["state"] == "startup_failed":
+        print(result["error"], file=sys.stderr)
+        return 125
     if not result["tree_empty"] or not result["output_complete"]:
         return 125
     if result["state"] == "timed_out":

@@ -95,11 +95,64 @@ def panel(session, method, **params):
     return handler(params, session_id=session)
 
 
-def check_history(session, ident, info, logs):
+def exercise_moved_project(root, call, session):
+    from unittest.mock import patch
+
+    home = Path(os.environ["HERMES_HOME"])
+    moved = root.with_name("moved")
+    replace = os.replace
+    grants = []
+
+    def after_publish(src, dst, *args, **kwargs):
+        replace(src, dst, *args, **kwargs)
+        path = Path(dst)
+        if path.name == "grant.json" and path.is_relative_to(home):
+            grants.append(path)
+            root.rename(moved)
+
+    try:
+        with patch.object(os, "replace", after_publish):
+            reply = call("run")
+        assert moved.is_dir() and not root.exists()
+        (grant,) = grants
+        job = grant.parent
+        assert reply.get("job_id") == job.name and "process" not in reply, reply
+        info = call("status", job_id=job.name)
+        assert reply["state"] == info["state"] == "startup_failed", info
+        assert (
+            info["tree_empty"] and info["exit_code"] is None and "metrics" not in info
+        )
+        assert info["error"] == reply["error"] and "worktree" in info["error"]
+        logs = call("logs", job_id=job.name)
+        assert logs["stderr"] == info["error"] and not logs["stdout"]
+        assert not logs["output_complete"] and root.name not in str((reply, info, logs))
+        (row,) = panel(session, "list")["jobs"]
+        assert row["job_id"] == job.name and row["state"] == info["state"]
+        assert panel(session, "logs", job_id=job.name) == logs
+        assert (job / "owner").is_file() and not (moved / "launched").exists()
+        result = (job / "result.json").read_bytes()
+    finally:
+        if moved.exists():
+            moved.rename(root)
+
+    replay = subprocess.run(
+        json.loads(grant.read_bytes())["command"],
+        cwd=root,
+        capture_output=True,
+        timeout=10,
+    )
+    assert replay.returncode == 64 and not (root / "launched").exists()
+    assert (job / "result.json").read_bytes() == result
+    print("panel: approved workdir moved, startup_failed, replay refused", flush=True)
+    return job.name
+
+
+def check_history(session, ident, info, logs, refused):
     page = panel(session, "list")
     assert not page["limited"]
-    assert len(page["jobs"]) == 1, page
-    row = page["jobs"][0]
+    rows = {j["job_id"]: j for j in page["jobs"]}
+    assert set(rows) == {ident, refused} and rows[refused]["state"] == "startup_failed"
+    row = rows[ident]
     assert row["job_id"] == ident and row["recipe"] == "unittest"
     assert row["metrics"] == info["metrics"] and row["state"] == "succeeded"
     assert (
@@ -306,10 +359,14 @@ def exercise():
         and str(root.name) in prompts[0]
         and not (root / "launched").exists()
     )
+    assert "job_id" not in denied and not panel(session, "list")["jobs"]
+    choice = "once"
+    refused = exercise_moved_project(root, call, session)
+    previous = len(prompts)
     choice = "always"
     accepted = call("run")
     print("accepted", str(accepted)[:550], flush=True)
-    assert "job_id" in accepted and len(prompts) >= 2
+    assert accepted["job_id"] != refused and len(prompts) > previous
 
     def status(job, states):
         until = time.monotonic() + 15
@@ -347,7 +404,11 @@ def exercise():
     assert call("status", job_id=accepted["job_id"]) == info
     assert call("logs", job_id="../bad").get("error")
     check_history(
-        session, accepted["job_id"], info, call("logs", job_id=accepted["job_id"])
+        session,
+        accepted["job_id"],
+        info,
+        call("logs", job_id=accepted["job_id"]),
+        refused,
     )
     (root / "launched").unlink()
     choice = "deny"

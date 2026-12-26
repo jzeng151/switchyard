@@ -7,8 +7,6 @@ import subprocess
 from contextlib import ExitStack, suppress
 from ctypes import wintypes as w
 
-import win32job as jobs
-
 k = c.WinDLL("kernel32", use_last_error=True)
 PTR = c.c_void_p
 SIZE = c.c_size_t
@@ -82,39 +80,100 @@ def require(ok):
         raise c.WinError(c.get_last_error())
 
 
+# winnt.h: the isolated gateway Python does not necessarily have pywin32.
+# SIZE_T and ULONG_PTR are pointer-sized, even though DWORD stays 32-bit.
+class BasicAccounting(c.Structure):
+    _fields_ = [
+        ("TotalUserTime", w.LARGE_INTEGER),
+        ("TotalKernelTime", w.LARGE_INTEGER),
+        ("ThisPeriodTotalUserTime", w.LARGE_INTEGER),
+        ("ThisPeriodTotalKernelTime", w.LARGE_INTEGER),
+        ("TotalPageFaultCount", w.DWORD),
+        ("TotalProcesses", w.DWORD),
+        ("ActiveProcesses", w.DWORD),
+        ("TotalTerminatedProcesses", w.DWORD),
+    ]
+
+
+class BasicLimits(c.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", w.LARGE_INTEGER),
+        ("PerJobUserTimeLimit", w.LARGE_INTEGER),
+        ("LimitFlags", w.DWORD),
+        ("MinimumWorkingSetSize", SIZE),
+        ("MaximumWorkingSetSize", SIZE),
+        ("ActiveProcessLimit", w.DWORD),
+        ("Affinity", SIZE),
+        ("PriorityClass", w.DWORD),
+        ("SchedulingClass", w.DWORD),
+    ]
+
+
+class ExtendedLimits(c.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", BasicLimits),
+        ("IoInfo", w.ULARGE_INTEGER * 6),  # IO_COUNTERS
+        ("ProcessMemoryLimit", SIZE),
+        ("JobMemoryLimit", SIZE),
+        ("PeakProcessMemoryUsed", SIZE),
+        ("PeakJobMemoryUsed", SIZE),
+    ]
+
+
+BASIC_ACCOUNTING = 1
+EXTENDED_LIMITS = 9
+KILL_ON_CLOSE = 0x2000
+create_job = api("CreateJobObjectW", w.HANDLE, PTR, w.LPCWSTR)
+set_job = api("SetInformationJobObject", w.BOOL, w.HANDLE, c.c_int, PTR, w.DWORD)
+query_job = api(
+    "QueryInformationJobObject", w.BOOL, w.HANDLE, c.c_int, PTR, w.DWORD, PTR
+)
+terminate_job = api("TerminateJobObject", w.BOOL, w.HANDLE, w.UINT)
+
+
 def job_object():
-    job = jobs.CreateJobObject(None, "")
-    limits = jobs.QueryInformationJobObject(job, jobs.JobObjectExtendedLimitInformation)
-    limits["BasicLimitInformation"]["LimitFlags"] = (
-        jobs.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-    )
-    jobs.SetInformationJobObject(job, jobs.JobObjectExtendedLimitInformation, limits)
+    limits = ExtendedLimits()
+    limits.BasicLimitInformation.LimitFlags = KILL_ON_CLOSE
+    job = create_job(None, None)
+    require(job)
+    try:
+        require(set_job(job, EXTENDED_LIMITS, c.byref(limits), c.sizeof(limits)))
+    except BaseException:
+        close(job)
+        raise
     return job
 
 
+def terminate(job, exit_code):
+    require(terminate_job(job, exit_code))
+
+
+def query(job, kind):
+    info = {BASIC_ACCOUNTING: BasicAccounting, EXTENDED_LIMITS: ExtendedLimits}[kind]()
+    require(query_job(job, kind, c.byref(info), c.sizeof(info), None))
+    return info
+
+
 def active(job):
-    return jobs.QueryInformationJobObject(
-        job, jobs.JobObjectBasicAccountingInformation
-    )["ActiveProcesses"]
+    return query(job, BASIC_ACCOUNTING).ActiveProcesses
 
 
 def accounting(job):
     # Optional counters must never replace a result or weaken active() checks.
     stats = {"cpu_seconds": None, "total_processes": None, "peak_commit_bytes": None}
-    with suppress(Exception):
-        basic = jobs.QueryInformationJobObject(
-            job, jobs.JobObjectBasicAccountingInformation
-        )
-        stats["total_processes"] = int(basic["TotalProcesses"])
+    with suppress(OSError):
+        basic = query(job, BASIC_ACCOUNTING)
+        stats["total_processes"] = basic.TotalProcesses
         # Windows reports cumulative user and kernel times in 100 ns ticks.
-        ticks = basic["TotalUserTime"] + basic["TotalKernelTime"]
+        ticks = basic.TotalUserTime + basic.TotalKernelTime
         stats["cpu_seconds"] = ticks / 10_000_000
-    with suppress(Exception):
-        limits = jobs.QueryInformationJobObject(
-            job, jobs.JobObjectExtendedLimitInformation
-        )
-        stats["peak_commit_bytes"] = int(limits["PeakJobMemoryUsed"])
+    with suppress(OSError):
+        stats["peak_commit_bytes"] = query(job, EXTENDED_LIMITS).PeakJobMemoryUsed
     return stats
+
+
+class ProcessCreationError(OSError):
+    """CreateProcessW explicitly failed, so there is no child to account for."""
 
 
 def launch(job, argv, cwd, out, err):
@@ -166,20 +225,19 @@ def launch(job, argv, cwd, out, err):
         flags = (
             EXTENDED_STARTUPINFO_PRESENT | subprocess.CREATE_NO_WINDOW | 0x400
         )  # UNICODE_ENVIRONMENT
-        require(
-            create(
-                argv[0],
-                c.create_unicode_buffer(subprocess.list2cmdline(argv)),
-                None,
-                None,
-                True,
-                flags,
-                c.create_unicode_buffer(block),
-                str(cwd),
-                c.byref(si),
-                c.byref(info),
-            )
-        )
+        if not create(
+            argv[0],
+            c.create_unicode_buffer(subprocess.list2cmdline(argv)),
+            None,
+            None,
+            True,
+            flags,
+            c.create_unicode_buffer(block),
+            str(cwd),
+            c.byref(si),
+            c.byref(info),
+        ):
+            raise ProcessCreationError(c.get_last_error(), "CreateProcessW failed")
         close(info.thread)
         return info.process
 
