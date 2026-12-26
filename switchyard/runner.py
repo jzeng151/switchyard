@@ -112,12 +112,12 @@ def command(job, root, timeout, plan=None):
         "-B",
         str(Path(__file__).with_name("supervise.py").resolve()),
         str(job),
-        str(root),
-        str(timeout),
-        plan.name,
-        "--",
-        *plan.argv,
+        *workload(root, timeout, plan),
     ]
+
+
+def workload(root, timeout, plan):
+    return [str(root), str(timeout), plan.name, "--", *plan.argv]
 
 
 def publish(path, data, *, durable=True):
@@ -144,22 +144,28 @@ def publish(path, data, *, durable=True):
         tmp.unlink(missing_ok=True)
 
 
-def status(job):
+def lease_held(job):
     import msvcrt
+
+    with (job / "owner").open("r+b") as f:
+        try:
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        except PermissionError:
+            return True
+        return False
+
+
+def status(job):
     import time
 
     if (job / "result.json").is_file():
         return json.loads((job / "result.json").read_text(encoding="utf8"))
     state = "cleanup_unverified"
     try:
-        with (job / "owner").open("r+b") as f:
-            try:
-                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-            except PermissionError:
-                state = "stopping" if (job / "cancel").exists() else "running"
-            else:
-                if (job / "result.json").is_file():
-                    return json.loads((job / "result.json").read_text(encoding="utf8"))
+        if lease_held(job):
+            state = "stopping" if (job / "cancel").exists() else "running"
+        elif (job / "result.json").is_file():
+            return json.loads((job / "result.json").read_text(encoding="utf8"))
     except FileNotFoundError:
         if time.time() - job.stat().st_ctime < 60:
             state = "starting"

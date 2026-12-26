@@ -4,12 +4,14 @@ import os
 import sys
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import duplicates
 import native
 import runner
+from inputs import fingerprint
 
 
 class Tail:
@@ -29,76 +31,6 @@ class Tail:
                     self.truncated = True
                     del self.data[:-65536]
         self.complete = True
-
-
-def fingerprint(root, name):
-    import hashlib
-    from pathlib import Path
-
-    digest = hashlib.sha256()
-
-    def fail(exc):
-        raise exc
-
-    try:
-        total = 0
-        python = name == "unittest"
-        for directory, dirs, files in os.walk(
-            root / "tests" if python else root, onerror=fail
-        ):
-            if not python:
-                dirs[:] = [
-                    d
-                    for d in dirs
-                    if d.lower()
-                    not in {
-                        ".git",
-                        "node_modules",
-                        "dist",
-                        "build",
-                        ".next",
-                        "coverage",
-                        "test-results",
-                        "playwright-report",
-                    }
-                ]
-            dirs.sort()
-            if any(
-                (Path(directory) / d).is_junction()
-                or (Path(directory) / d).is_symlink()
-                for d in dirs
-            ):
-                return None
-            for filename in sorted(files):
-                if not filename.lower().endswith(
-                    ".py"
-                    if python
-                    else (
-                        ".js",
-                        ".jsx",
-                        ".mjs",
-                        ".cjs",
-                        ".ts",
-                        ".tsx",
-                        ".mts",
-                        ".cts",
-                        ".html",
-                        ".css",
-                        ".json",
-                        ".vue",
-                        ".svelte",
-                    )
-                ):
-                    continue
-                p = Path(directory) / filename
-                total += p.stat().st_size
-                if total > 32000000 or p.is_symlink():
-                    return None
-                digest.update(p.relative_to(root).as_posix().encode() + b"\0")
-                digest.update(hashlib.sha256(p.read_bytes()).digest())
-        return digest.hexdigest()
-    except OSError:
-        return None
 
 
 def snapshot(out, err):
@@ -156,7 +88,7 @@ def watch_tree(job, tree, proc, deadline, out, err, measure):
         time.sleep(max(0, min(0.01 if grace_end else 0.03, until - time.monotonic())))
 
 
-def execute(job, root, timeout, plan):
+def execute(job, root, timeout, plan, *, evidence=None):
     with ExitStack() as stack:
         tree = native.job_object()
         stack.callback(tree.Close)
@@ -176,9 +108,19 @@ def execute(job, root, timeout, plan):
                 **native.accounting(tree),
             }
 
-        rc, end_state, leftovers = watch_tree(
-            job, tree, proc, deadline, out, err, measure
-        )
+        marker = job / "match.json"
+        if evidence:
+            with suppress(OSError):
+                runner.publish(marker, evidence, durable=False)
+        try:
+            rc, end_state, leftovers = watch_tree(
+                job, tree, proc, deadline, out, err, measure
+            )
+        finally:
+            # The supervisor still holds the lease during log draining and the end scan.
+            if evidence:
+                with suppress(OSError):
+                    marker.unlink(missing_ok=True)
         empty = not native.active(tree)
         metrics = measure(finished=empty)
         out.thread.join(1)
@@ -242,6 +184,7 @@ def main():
             )
         else:
             try:
+                evidence = duplicates.evidence(job, grant, start)
                 plan = approved_recipe(job, root, timeout, name, sys.argv[6], grant)
                 if plan is None:
                     result = dict(
@@ -251,7 +194,7 @@ def main():
                         output_complete=True,
                     )
                 else:
-                    result = execute(job, root, timeout, plan)
+                    result = execute(job, root, timeout, plan, evidence=evidence)
             except Exception as exc:
                 result = dict(
                     state="cleanup_unverified",
