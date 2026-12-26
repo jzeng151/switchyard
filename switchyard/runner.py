@@ -155,9 +155,23 @@ def lease_held(job):
         return False
 
 
-def status(job):
+def read_metadata(path):
+    with path.open("rb") as f:
+        data = f.read(65537)
+    if len(data) > 65536:
+        raise ValueError("Oversized job metadata")
+    return json.loads(data.decode("utf8"))
+
+
+def grant_is_current(grant):
     import time
 
+    issued = grant.get("issued") if isinstance(grant, dict) else None
+    now = time.time()
+    return type(issued) in (float, int) and now - 60 <= issued <= now
+
+
+def status(job):
     if (job / "result.json").is_file():
         return json.loads((job / "result.json").read_text(encoding="utf8"))
     state = "cleanup_unverified"
@@ -167,8 +181,13 @@ def status(job):
         elif (job / "result.json").is_file():
             return json.loads((job / "result.json").read_text(encoding="utf8"))
     except FileNotFoundError:
-        if time.time() - job.stat().st_ctime < 60:
-            state = "starting"
+        # The job directory predates the human decision. Only a fresh grant
+        # buys startup time, and never after an owner has lost its lease.
+        try:
+            if grant_is_current(read_metadata(job / "grant.json")):
+                state = "starting"
+        except (OSError, ValueError, RecursionError):
+            pass
     try:
         live = json.loads((job / "live.json").read_text(encoding="utf8"))
     except (OSError, ValueError):

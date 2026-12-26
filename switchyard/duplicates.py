@@ -3,7 +3,6 @@
 import hashlib
 import json
 import re
-import time
 from typing import NamedTuple
 from pathlib import Path
 
@@ -15,14 +14,6 @@ else:  # Direct, isolated supervisor invocation.
 
 
 _UNAVAILABLE = (OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError)
-
-
-def _read(path):
-    with path.open("rb") as f:
-        data = f.read(65537)
-    if len(data) > 65536:
-        raise ValueError("Oversized job metadata")
-    return json.loads(data.decode("utf8"))
 
 
 def _marker(job, session, grant, sample):
@@ -38,7 +29,7 @@ def _marker(job, session, grant, sample):
 def evidence(job, grant, sample):
     if sample:
         try:
-            session = _read(job / "session.json")["session"]
+            session = runner.read_metadata(job / "session.json")["session"]
             return _marker(job, session, grant, sample)
         except _UNAVAILABLE:
             pass  # Missing evidence never changes the launch decision.
@@ -54,15 +45,15 @@ def _running(job, session_id=None):
             or not (job / "match.json").is_file()
         ):
             return None
-        session = _read(job / "session.json")["session"]
+        session = runner.read_metadata(job / "session.json")["session"]
         if (
             not isinstance(session, str)
             or not session
             or (session_id is not None and session != session_id)
         ):
             return None
-        grant = _read(job / "grant.json")
-        marker = _read(job / "match.json")
+        grant = runner.read_metadata(job / "grant.json")
+        marker = runner.read_metadata(job / "match.json")
         sample = marker["start_fingerprint"]
         if (
             not re.fullmatch("[a-f0-9]{64}", sample)
@@ -100,11 +91,11 @@ def _recent(job, session, root, seconds, plan, identity):
             )
         ):
             return False
-        if _read(job / "session.json")["session"] != session:
+        if runner.read_metadata(job / "session.json")["session"] != session:
             return False
-        grant = _read(job / "grant.json")
+        grant = runner.read_metadata(job / "grant.json")
         return (
-            0 <= time.time() - grant["issued"] <= 60
+            runner.grant_is_current(grant)
             and grant["command"] == runner.command(job, root, seconds, plan)
             and grant["identity"] == identity
             and grant["evidence"] == plan.evidence

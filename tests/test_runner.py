@@ -422,6 +422,40 @@ while time.monotonic()<end:
         self.assertGreaterEqual(r["metrics"]["elapsed_seconds"], 4)
         self.assert_stopped(pid)
 
+    def test_startup_grace_begins_at_approval_not_submission(self):
+        from unittest.mock import patch
+        from switchyard import panel, runner
+
+        job = self.path / ("a" * 32)
+        job.mkdir()
+        runner.publish(job / "session.json", {"session": "one"})
+        approved_at = job.stat().st_ctime + 120
+        with patch("time.time", return_value=approved_at):
+            runner.authorize(job, self.root, 10)
+            self.assertEqual(runner.status(job)["state"], "starting")
+            self.assertEqual(
+                panel.page(self.path, "one")["jobs"][0]["state"], "starting"
+            )
+        with patch("time.time", return_value=approved_at + 61):
+            self.assertEqual(runner.status(job)["state"], "cleanup_unverified")
+
+    def test_bad_grant_times_do_not_look_like_a_fresh_launch(self):
+        from switchyard import runner
+
+        for issued in (
+            None,
+            "bad",
+            True,
+            10**400,
+            time.time() + 3600,
+            time.time() - 61,
+        ):
+            with self.subTest(issued=issued):
+                runner.publish(self.job / "grant.json", {"issued": issued})
+                self.assertEqual(runner.status(self.job)["state"], "cleanup_unverified")
+        runner.authorize(self.job, self.root, 10)
+        self.assertEqual(runner.status(self.job)["state"], "starting")
+
     def test_supervisor_loss_is_not_a_completed_run(self):
         import psutil
 

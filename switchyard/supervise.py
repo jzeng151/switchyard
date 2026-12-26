@@ -147,7 +147,7 @@ def approved_recipe(job, root, timeout, name, executable, grant):
             runner.worktree_identity(root, name) == grant["identity"]
             and runner.command(job, root, timeout, plan) == grant["command"]
             and grant["evidence"] == plan.evidence
-            and 0 <= time.time() - grant["issued"] <= 60
+            and runner.grant_is_current(grant)
         ):
             return plan
     except (ValueError, OSError, KeyError, TypeError):
@@ -167,7 +167,7 @@ def main():
         expected = grant["command"]
         if (
             not 1 <= timeout <= 3600
-            or not 0 <= time.time() - grant["issued"] <= 60
+            or not runner.grant_is_current(grant)
             or grant["identity"] != runner.worktree_identity(root, name)
             or [s.replace("\\", "/") for s in sys.argv[1:]]
             != [s.replace("\\", "/") for s in expected[4:]]
