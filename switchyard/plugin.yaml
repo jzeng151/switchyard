@@ -1,21 +1,24 @@
 name: switchyard
-version: 0.3.2
+version: 0.4.0
 description: Run approved Windows checks and inspect this chat’s jobs, possible duplicates, resource use and logs in Desktop.
 author: Switchyard contributors
 kind: standalone
 requires_hermes: ">=1.1.0"
-provides_tools: [switchyard_cancel, switchyard_logs, switchyard_run, switchyard_status]
+provides_tools: [switchyard_cancel, switchyard_logs, switchyard_projects, switchyard_run, switchyard_status]
 provides_hooks: [agent_loop_stopped, on_session_end, on_session_finalize, post_approval_response, pre_tool_call]
 config_schema:
+  projects:
+    type: list
+    description: Trusted entries with name, path and recipes. Omit for single-project mode. An empty list disables runs.
   project:
     type: str
     default: ""
-    description: Absolute directory of one trusted project. Empty disables launches.
+    description: Single-project mode only. Absolute directory of a trusted project.
   recipe:
     type: str
     default: unittest
     choices: [unittest, npm-test, npm-build, vitest, playwright]
-    description: One trusted check. npm executes the named script and its pre/post lifecycle.
+    description: Single-project mode only. npm executes the named script and its pre/post lifecycle.
   node_executable:
     type: str
     default: ""

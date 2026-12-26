@@ -94,6 +94,24 @@ const logs = {
   stdout_truncated: true, stderr_truncated: false, output_complete: false,
 }
 
+test('project labels distinguish the same recipe in history, inspection, and cancellation', async t => {
+  const jobs = [
+    { ...active, project: 'api' },
+    { ...done, recipe: 'vitest', project: 'web' },
+    { ...done, job_id: 'c'.repeat(32) },
+  ]
+  const ui = mount(t, method => method === 'plugin.switchyard.list' ? { jobs, limited: false } : logs)
+  await ui.findByText(logs.stdout)
+  assert.equal(ui.getAllByText('api / vitest').length, 2)
+  fireEvent.click(ui.getByText('Cancel job'))
+  assert.match(ui.container.textContent, /Stop api \/ vitest/)
+  fireEvent.click(ui.getByRole('button', { name: /web \/ vitest/ }))
+  assert.equal(ui.getAllByText('web / vitest').length, 2)
+  assert.equal(ui.queryByText('Confirm cancel'), null)
+  fireEvent.click(ui.getByRole('button', { name: /npm-test/ }))
+  assert.equal(ui.getAllByText('npm-test').length, 2)
+})
+
 test('inspect a run without confusing tree metrics, duplicate hints, or output from another job', async t => {
   const ui = mount(t, (method, params) => method === 'plugin.switchyard.list'
     ? { jobs: [active, done], limited: true }
