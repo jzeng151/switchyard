@@ -1,5 +1,5 @@
 name: switchyard
-version: 0.3.0
+version: 0.3.1
 description: Run approved Windows checks and inspect this chat’s jobs, possible duplicates, resource use and logs in Desktop.
 author: Switchyard contributors
 kind: standalone

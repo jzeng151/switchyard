@@ -439,6 +439,36 @@ while time.monotonic()<end:
         with patch("time.time", return_value=approved_at + 61):
             self.assertEqual(runner.status(job)["state"], "cleanup_unverified")
 
+    def test_large_node_project_tracks_edits_beyond_the_old_sample_limit(self):
+        from switchyard.inputs import compare, fingerprint
+
+        docs = self.root / "docs"
+        docs.mkdir()
+        report = docs / "audit.json"
+        with report.open("wb") as file:
+            file.truncate(53_000_000)
+        source = self.root / "web.ts"
+        source.write_text("v1")
+        prior = fingerprint(self.root, "vitest")
+        self.assertEqual(compare(prior, fingerprint(self.root, "vitest")), "unchanged")
+        source.write_text("v2")
+        changed = fingerprint(self.root, "vitest")
+        self.assertEqual(compare(prior, changed), "changed")
+        with report.open("r+b") as file:
+            file.seek(-1, os.SEEK_END)
+            file.write(b"1")
+        self.assertEqual(compare(changed, fingerprint(self.root, "vitest")), "changed")
+
+    def test_oversized_node_sample_never_falls_back_to_a_prefix(self):
+        from switchyard.inputs import fingerprint
+
+        report = self.root / "large.json"
+        with report.open("wb") as file:
+            file.truncate(256_000_001)
+        self.assertIsNone(fingerprint(self.root, "vitest"))
+        report.write_text("{}")
+        self.assertTrue(fingerprint(self.root, "vitest"))
+
     def test_bad_grant_times_do_not_look_like_a_fresh_launch(self):
         from switchyard import runner
 

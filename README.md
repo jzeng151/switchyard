@@ -1,4 +1,4 @@
-# Switchyard · Windows runner 0.3.0
+# Switchyard · Windows runner 0.3.1
 
 Development build for **one trusted local Hermes profile and one project**, not a queue. Run the isolated test below before considering a pilot. It does not install anything into your profile. Do not point it at untrusted code: all recipes execute project code under your Windows account. Job Objects manage lifetime, not security isolation.
 
@@ -81,7 +81,7 @@ Node jobs receive `CI=1`, the configured Node directory first on PATH and `PLAYW
 
 The launcher compares project identity, arguments, recipe, timeout and, for Node, package.json bytes, CLI entry bytes and Node file metadata. It rechecks immediately before launch. A changed selection requires a fresh decision. `approval_changed` means the runner rejected the changed input without starting it. Never edit the approved scripts, toolchain or dependencies while a run starts or executes. The runner does not hold a filesystem lock or pin every transitive input. Windows checks a directory identity, not a project sandbox.
 
-Node input fingerprints cover JS/TS (including JSX/TSX, MJS/CJS, MTS/CTS), HTML, CSS, JSON, Svelte and Vue files under the project except `.git`, `node_modules`, `dist`, `build`, `.next`, `coverage`, `test-results` and `playwright-report`. Unknown for oversized samples (over 32 MB), unreadable paths or detected redirects. A match is not a release gate. Output snapshots are best effort, roughly every 400 ms; ask for logs after the completion notice for final tails.
+Node input fingerprints cover JS/TS (including JSX/TSX, MJS/CJS, MTS/CTS), HTML, CSS, JSON, Svelte and Vue files under the project except `.git`, `node_modules`, `dist`, `build`, `.next`, `coverage`, `test-results` and `playwright-report`. Switchyard streams the full contents in chunks of at most 256 KiB per read. The total limit is 256 MB for Node and 32 MB for Python (decimal). Larger samples, unreadable paths, detected redirects or a detected size change while reading return `unknown`, never a partial match. A match is not a release gate. Output snapshots are best effort, roughly every 400 ms; ask for logs after the completion notice for final tails.
 
 ## Manual pilot (not part of the isolated test)
 

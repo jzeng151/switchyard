@@ -14,6 +14,7 @@ def fingerprint(root, name):
     try:
         total = 0
         python = name == "unittest"
+        limit = 32_000_000 if python else 256_000_000
         for directory, dirs, files in os.walk(
             root / "tests" if python else root, onerror=fail
         ):
@@ -62,11 +63,27 @@ def fingerprint(root, name):
                 ):
                     continue
                 p = Path(directory) / filename
-                total += p.stat().st_size
-                if total > 32000000 or p.is_symlink():
+                if p.is_symlink():
                     return None
+                size = p.stat().st_size
+                if total + size > limit:
+                    return None
+                # Stream the full content, not just a prefix. Don't let a
+                # growing file bypass the byte budget or silently shrink.
+                content = hashlib.sha256()
+                remaining = size
+                with p.open("rb") as source:
+                    while remaining:
+                        chunk = source.read(min(remaining, 256 * 1024))
+                        if not chunk:
+                            return None
+                        content.update(chunk)
+                        remaining -= len(chunk)
+                    if source.read(1):
+                        return None
+                total += size
                 digest.update(p.relative_to(root).as_posix().encode() + b"\0")
-                digest.update(hashlib.sha256(p.read_bytes()).digest())
+                digest.update(content.digest())
         return digest.hexdigest()
     except OSError:
         return None
