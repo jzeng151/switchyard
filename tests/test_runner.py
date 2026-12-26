@@ -61,6 +61,85 @@ class Runner(unittest.TestCase):
         self.assertTrue((self.job / "result.json").exists(), (out, err))
         return self.runtime.status(self.job)
 
+    def test_fixed_node_entrypoints_and_limits(self):
+        from switchyard import runner
+        import shutil
+
+        (self.root / "tests").rmdir()
+        (self.root / "package.json").write_text("{}")
+        for name, path, flags in [
+            ("vitest", "vitest/vitest.mjs", "run --maxWorkers=2"),
+            ("playwright", "@playwright/test/cli.js", "test --workers=1"),
+        ]:
+            with self.subTest(name=name):
+                entry = self.root / "node_modules" / path
+                entry.parent.mkdir(parents=True)
+                entry.write_text(
+                    'console.log(process.argv.slice(2).join(" "));console.error("err-tail");process.exitCode=7'
+                )
+                job = self.path / name
+                job.mkdir()
+                plan = runner.resolve(self.root, name, shutil.which("node.exe"))
+                runner.authorize(job, self.root, 10, plan)
+                p = subprocess.run(
+                    runner.command(job, self.root, 10, plan),
+                    capture_output=True,
+                    timeout=15,
+                )
+                r = runner.status(job)
+                self.assertEqual(
+                    (p.returncode, r["state"], r["exit_code"], r["tree_empty"]),
+                    (7, "failed", 7, True),
+                )
+                self.assertEqual(
+                    (r["stdout"].strip(), r["stderr"].strip()), (flags, "err-tail")
+                )
+
+    def test_removed_script_makes_grant_terminal_without_launch(self):
+        import shutil
+        from switchyard import runner
+
+        package = self.root / "package.json"
+        package.write_text('{"scripts":{"test":"node smoke.cjs"}}')
+        plan = runner.resolve(self.root, "npm-test", shutil.which("node.exe"))
+        runner.authorize(self.job, self.root, 12, plan)
+        argv = runner.command(self.job, self.root, 12, plan)
+        package.write_text("{}")
+        proc = subprocess.run(argv, capture_output=True, timeout=12)
+        self.assertNotEqual(proc.returncode, 0)
+        result = runner.status(self.job)
+        self.assertEqual(result["state"], "approval_changed")
+        self.assertIsNone(result["exit_code"])
+        self.assertTrue(result["tree_empty"])
+
+    def test_build_grant_invalidated_by_new_postbuild(self):
+        import json
+        import shutil
+        from switchyard import runner
+
+        package = self.root / "package.json"
+        data = {"scripts": {"build": "node make.cjs"}}
+        (self.root / "make.cjs").write_text('require("fs").writeFileSync("ran","yes")')
+        package.write_text(json.dumps(data))
+
+        def approve(job):
+            plan = runner.resolve(self.root, "npm-build", shutil.which("node.exe"))
+            runner.authorize(job, self.root, 12, plan)
+            return runner.command(job, self.root, 12, plan)
+
+        argv = approve(self.job)
+        data["scripts"]["postbuild"] = "node make.cjs"
+        package.write_text(json.dumps(data))
+        p = subprocess.run(argv, capture_output=True, timeout=16)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(runner.status(self.job)["state"], "approval_changed")
+        self.assertFalse((self.root / "ran").exists())
+        retry = self.path / "fresh"
+        retry.mkdir()
+        p = subprocess.run(approve(retry), capture_output=True, timeout=16)
+        self.assertEqual(p.returncode, 0, runner.status(retry))
+        self.assertEqual((self.root / "ran").read_text(), "yes")
+
     def test_unittest_failure_reports_exit_and_both_streams(self):
         self.start(
             'print("stdout α", flush=True)\nprint("stderr β",file=sys.stderr)\nself.fail("expected failure")'
