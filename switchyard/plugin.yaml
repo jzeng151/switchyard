@@ -1,6 +1,6 @@
 name: switchyard
-version: 0.2.0
-description: One explicitly approved local Windows check with process-tree cancellation and separate output tails.
+version: 0.3.0
+description: Run approved Windows checks and inspect this chat’s jobs, possible duplicates, resource use and logs in Desktop.
 author: Switchyard contributors
 kind: standalone
 requires_hermes: ">=1.1.0"
