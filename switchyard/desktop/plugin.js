@@ -129,7 +129,7 @@ function Browser({ scope, list, jobs }) {
 }
 
 function status(job) {
-  const tone = job.state === 'succeeded' ? 'good' : job.state === 'failed' ? 'bad'
+  const tone = job.state === 'succeeded' ? 'good' : ['failed', 'startup_failed'].includes(job.state) ? 'bad'
     : ['cleanup_unverified', 'timed_out', 'stopping'].includes(job.state) ? 'warn' : 'muted'
   return h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 5 } },
     h(StatusDot, { tone }), job.state.replaceAll('_', ' '))
@@ -161,6 +161,15 @@ function Inspect({ job, scope, list }) {
     matches.length > 0 && h('div', { style: { ...muted, marginTop: 8 } },
       h('strong', { style: warning }, 'Possible duplicate: '), matches.map(short).join(', '),
       '. Each job runs separately.'),
+    job.state === 'startup_failed'
+      ? h('p', { style: warning }, 'The check did not start. See the diagnostic below.')
+      : h(RunDetails, { job, cleanup }),
+    cancellable(job) && h(Cancel, { job, scope, list }),
+    h(Logs, { job, scope }))
+}
+
+function RunDetails({ job, cleanup }) {
+  return h('div', null,
     h(Metrics, { metrics: job.metrics }),
     h('div', { style: { ...row, ...muted } },
       `Root exit: ${Number.isInteger(job.exit_code) ? job.exit_code : '—'}`,
@@ -171,9 +180,7 @@ function Inspect({ job, scope, list }) {
       typeof job.inputs_before_launch === 'string' && h('div', {
         style: job.inputs_before_launch === 'changed' ? warning : undefined,
       }, `Approval → start: ${job.inputs_before_launch}`),
-      h('div', { style: job.inputs === 'changed' ? warning : undefined }, `Start → finish: ${job.inputs}`)),
-    cancellable(job) && h(Cancel, { job, scope, list }),
-    h(Logs, { job, scope }))
+      h('div', { style: job.inputs === 'changed' ? warning : undefined }, `Start → finish: ${job.inputs}`)))
 }
 
 function Cancel({ job, scope, list }) {
@@ -228,7 +235,8 @@ function Metrics({ metrics: m }) {
 function Logs({ job, scope }) {
   const logs = useSnapshot(scope, job)
   const data = logs.data
-  const streams = ['stdout', 'stderr']
+  const startup = job.state === 'startup_failed'
+  const streams = startup ? ['stderr'] : ['stdout', 'stderr']
   return h('section', { style: { borderTop: rule, marginTop: 10, paddingTop: 10 } },
     h('div', { style: row }, h('strong', null, 'Redacted output'),
       button('Refresh logs', () => logs.refetch(), 'ghost', logs.isFetching)),
@@ -236,7 +244,7 @@ function Logs({ job, scope }) {
       : !logs.isFetchedAfterMount ? note('Loading logs…')
       : !streams.every(name => typeof data[name] === 'string') ? note('Invalid log response.')
       : h('div', null,
-        h('div', { style: muted }, data.output_complete === true ? 'Capture complete'
+        h('div', { style: muted }, startup ? 'Startup diagnostic' : data.output_complete === true ? 'Capture complete'
           : active(job) ? 'Partial output · job in progress' : 'Partial output · capture not verified'),
         streams.map(name => h('div', { key: name, style: { marginTop: 8 } },
           h('div', { style: { ...row, ...muted } }, h('code', null, name),

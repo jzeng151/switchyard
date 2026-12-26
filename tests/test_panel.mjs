@@ -226,6 +226,16 @@ test('the next poll disarms an open confirmation and fetches the final tails', a
   assert.match(ui.container.textContent, /truncated/i)
   assert.equal(ui.calls.some(call => call.method === 'plugin.switchyard.cancel'), false)
 })
+test('startup failure shows the diagnostic without implying the workload ran', async t => {
+  const job = { job_id: 'd'.repeat(32), recipe: 'vitest', state: 'startup_failed', tree_empty: true, inputs: 'unknown' }
+  const stderr = 'Could not load the Windows runner. Check the Switchyard installation.'
+  const ui = mount(t, method => method === 'plugin.switchyard.list'
+    ? { jobs: [job] } : { stdout: '', stderr, output_complete: false })
+  await ui.findByText(stderr)
+  assert.match(ui.container.textContent, /check did not start/i)
+  assert.doesNotMatch(ui.container.textContent, /partial output|root exit|cancel job|start → finish|capture complete/i)
+})
+
 test('summary and run times remain separated when Desktop lays out a narrow panel', async t => {
   const ui = mount(t, method => method === 'plugin.switchyard.list' ? { jobs: [active] } : logs)
   await ui.findByText(logs.stdout)
