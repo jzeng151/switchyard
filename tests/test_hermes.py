@@ -127,6 +127,7 @@ def exercise_npm(root, call, prompts, status, configure):
     assert result["state"] == "succeeded" and result["tree_empty"], logs
     assert order.read_text() == "before check after " and "check-ran" in logs["stdout"]
     assert result["recipe"] == "npm-test"
+    assert result["metrics"]["total_processes"] >= 4
     assert result["stdout_truncated"] and not result["stderr_truncated"]
     assert (
         logs.get("stdout_truncated") is True and logs.get("stderr_truncated") is False
@@ -224,6 +225,10 @@ def exercise():
     info = status(accepted["job_id"], ["succeeded"])
     print("normal", str(info)[:220], flush=True)
     assert info["tree_empty"] and (root / "launched").exists()
+    assert info["metrics"]["elapsed_seconds"] > 0
+    assert info["metrics"]["total_processes"] >= 1
+    assert info["metrics"]["cpu_seconds"] >= 0
+    assert info["metrics"]["peak_commit_bytes"] > 0
     assert "Hello from Hermes" in call("logs", job_id=accepted["job_id"])["stdout"]
     import psutil
     from terminal_backends.process_registry import process_registry
@@ -234,6 +239,8 @@ def exercise():
         and notice["exit_code"] == 0
         and accepted["job_id"] in notice["output"]
     ), notice
+    assert "metrics:" in notice["output"], notice
+    assert json.loads(notice["output"].split("metrics:")[-1]) == info["metrics"]
     print("received Hermes completion event", flush=True)
     event = process_registry.wait(accepted["process"], timeout=12)
     print("process outcome", str(event)[:180], flush=True)
@@ -248,6 +255,7 @@ def exercise():
     assert not (root / "launched").exists()
     choice = "once"
     session = "different-session"
+    assert call("status", job_id=accepted["job_id"]) == {"error": "Unknown job"}
     assert call("logs", job_id=accepted["job_id"]).get("error")
     assert call("cancel", job_id=accepted["job_id"]).get("error")
     session = "switchyard-local-check"
@@ -383,6 +391,7 @@ def exercise():
             )
             if action != "kill":
                 assert result["state"] == "cancelled" and result["tree_empty"]
+                assert result["metrics"]["total_processes"] >= 2
             process_registry.wait(a["process"], timeout=8)
         finally:
             control.kill()

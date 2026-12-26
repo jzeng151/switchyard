@@ -4,7 +4,7 @@ import ctypes as c
 import msvcrt
 import os
 import subprocess
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from ctypes import wintypes as w
 
 import win32job as jobs
@@ -96,6 +96,25 @@ def active(job):
     return jobs.QueryInformationJobObject(
         job, jobs.JobObjectBasicAccountingInformation
     )["ActiveProcesses"]
+
+
+def accounting(job):
+    # Optional counters must never replace a result or weaken active() checks.
+    stats = {"cpu_seconds": None, "total_processes": None, "peak_commit_bytes": None}
+    with suppress(Exception):
+        basic = jobs.QueryInformationJobObject(
+            job, jobs.JobObjectBasicAccountingInformation
+        )
+        stats["total_processes"] = int(basic["TotalProcesses"])
+        # Windows reports cumulative user and kernel times in 100 ns ticks.
+        ticks = basic["TotalUserTime"] + basic["TotalKernelTime"]
+        stats["cpu_seconds"] = ticks / 10_000_000
+    with suppress(Exception):
+        limits = jobs.QueryInformationJobObject(
+            job, jobs.JobObjectExtendedLimitInformation
+        )
+        stats["peak_commit_bytes"] = int(limits["PeakJobMemoryUsed"])
+    return stats
 
 
 def launch(job, argv, cwd, out, err):

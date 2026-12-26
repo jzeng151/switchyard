@@ -110,11 +110,10 @@ def snapshot(out, err):
     )
 
 
-def watch_tree(job, tree, proc, deadline, out, err):
+def watch_tree(job, tree, proc, deadline, out, err, measure):
     """One execution budget and one cancel signal until the last member exits."""
     grace_end = None
     last_live = 0
-    previous = None
     rc = None
     while True:
         if rc is None:
@@ -147,12 +146,11 @@ def watch_tree(job, tree, proc, deadline, out, err):
         # Don't spend the last part of the budget writing status snapshots.
         if grace_end is None and deadline - now > 0.25 and now - last_live > 0.4:
             live = snapshot(out, err)
-            if live != previous and (out.data or err.data):
-                try:
-                    runner.publish(job / "live.json", live, durable=False)
-                    previous = live
-                except OSError:
-                    pass
+            live["metrics"] = measure()
+            try:
+                runner.publish(job / "live.json", live, durable=False)
+            except OSError:
+                pass
             last_live = now
         until = min(deadline, grace_end) if grace_end is not None else deadline
         time.sleep(max(0, min(0.01 if grace_end else 0.03, until - time.monotonic())))
@@ -164,11 +162,25 @@ def execute(job, root, timeout, plan):
         stack.callback(tree.Close)
         with ExitStack() as writers:
             out, err = Tail(writers), Tail(writers)
-            deadline = time.monotonic() + timeout
+            started_at = time.time()
+            started = time.monotonic()
+            deadline = started + timeout
             proc = native.launch(tree, plan.argv, root, out.w, err.w)
             stack.callback(native.close, proc)
-        rc, end_state, leftovers = watch_tree(job, tree, proc, deadline, out, err)
+
+        def measure(*, finished=False):
+            return {
+                "started_at_unix_s": started_at,
+                "finished_at_unix_s": time.time() if finished else None,
+                "elapsed_seconds": time.monotonic() - started,
+                **native.accounting(tree),
+            }
+
+        rc, end_state, leftovers = watch_tree(
+            job, tree, proc, deadline, out, err, measure
+        )
         empty = not native.active(tree)
+        metrics = measure(finished=empty)
         out.thread.join(1)
         err.thread.join(1)
         state = end_state or ("failed" if rc else "succeeded")
@@ -180,6 +192,7 @@ def execute(job, root, timeout, plan):
             tree_empty=empty,
             leftovers_ended=leftovers and empty,
             output_complete=out.complete and err.complete,
+            metrics=metrics,
             **snapshot(out, err),
         )
 
@@ -270,6 +283,8 @@ def main():
         result["output_complete"],
         "leftovers ended:",
         result.get("leftovers_ended", False),
+        "metrics:",
+        json.dumps(result.get("metrics")),
     )
     if not result["tree_empty"] or not result["output_complete"]:
         return 125
