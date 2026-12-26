@@ -106,23 +106,40 @@ def decided(ctx, event):
     # Require an actual, correlated decision, not just absence of a denial.
     if not (event.pattern_key or "").startswith("plugin_rule:switchyard:"):
         return
+    if event.choice not in ("once", "session", "always"):
+        return
     with _lock:
-        for launch in _pending.values():
-            if event.pattern_key != "plugin_rule:switchyard:" + launch.job.name:
-                continue
-            if (
-                event.choice in ("once", "session", "always")
-                and event.session_id == launch.session
-                and launch.current(ctx.services)
-            ):
-                runner.authorize(
-                    launch.job,
-                    launch.root,
-                    launch.seconds,
-                    launch.plan,
-                    launch.identity,
-                )
-            break
+        launch = next(
+            (
+                item
+                for item in _pending.values()
+                if event.pattern_key == "plugin_rule:switchyard:" + item.job.name
+            ),
+            None,
+        )
+    if (
+        not launch
+        or event.session_id != launch.session
+        or not launch.current(ctx.services)
+    ):
+        return
+    # Never hold the shared pending-launch lock during a source scan. The
+    # terminal call may have ended or its settings may have changed meanwhile.
+    sample = runner.approval_sample(launch.root, launch.plan.name)
+    with _lock:
+        if not any(item is launch for item in _pending.values()) or not launch.current(
+            ctx.services
+        ):
+            return
+        if not (launch.job / "grant.json").exists():
+            runner.authorize(
+                launch.job,
+                launch.root,
+                launch.seconds,
+                launch.plan,
+                launch.identity,
+                sample=sample,
+            )
 
 
 def jobs(services):

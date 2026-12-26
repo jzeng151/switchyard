@@ -176,17 +176,32 @@ def status(job):
     return {**live, "state": state, "tree_empty": None, "exit_code": None}
 
 
-def authorize(job, root, timeout, plan=None, identity=None):
+def approval_sample(root, name):
     import time
 
+    if __package__:
+        from .inputs import fingerprint
+    else:
+        from inputs import fingerprint
+
+    # Sampling must not extend the existing approval lifetime.
+    return time.time(), fingerprint(root, name)
+
+
+def authorize(job, root, timeout, plan=None, identity=None, *, sample=None):
     plan = plan or resolve(root)
+    identity = identity or worktree_identity(root, plan.name)
+    issued, approved = (
+        sample if sample is not None else approval_sample(root, plan.name)
+    )
     publish(
         job / "grant.json",
         {
             "command": command(job, root, timeout, plan),
             "evidence": plan.evidence,
-            "issued": time.time(),
-            "identity": identity or worktree_identity(root, plan.name),
+            "issued": issued,
+            "approval_fingerprint": approved,
+            "identity": identity,
         },
     )
 

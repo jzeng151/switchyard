@@ -434,6 +434,43 @@ while time.monotonic()<end:
         self.assertEqual(r["state"], "cleanup_unverified")
         self.assertIsNone(r.get("metrics", {}).get("finished_at_unix_s"))
 
+    def test_edit_between_approval_and_launch_is_not_an_edit_during_execution(self):
+        from switchyard import runner
+
+        source = "import unittest\nclass Example(unittest.TestCase):\n    def test_version(self):\n        print('OLD')\n        self.assertTrue(True)\n"
+        self.source.write_text(source)
+        runner.authorize(self.job, self.root, 10)
+        self.source.write_text(source.replace("OLD", "NEW").replace("True)", "False)"))
+        run = subprocess.run(
+            runner.command(self.job, self.root, 10), capture_output=True, timeout=15
+        )
+        result = runner.status(self.job)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("NEW", result["stdout"])
+        self.assertEqual(result["inputs"], "unchanged")
+        self.assertEqual(result.get("inputs_before_launch"), "changed")
+        self.assertIn(b"before launch: changed", run.stdout)
+
+    def test_unavailable_start_sample_does_not_discard_the_finish_sample(self):
+        from switchyard import runner
+
+        self.source.write_text(
+            "from pathlib import Path\nimport unittest\nclass Example(unittest.TestCase):\n    def test_it(self): Path('tests/oversize.py').unlink()\n"
+        )
+        with (self.root / "tests/oversize.py").open("wb") as file:
+            file.truncate(32_000_001)
+        runner.authorize(self.job, self.root, 10)
+        run = subprocess.run(
+            runner.command(self.job, self.root, 10), capture_output=True, timeout=15
+        )
+        result = runner.status(self.job)
+        self.assertEqual(run.returncode, 0)
+        self.assertIsNone(result["start_fingerprint"])
+        self.assertTrue(result["end_fingerprint"])
+        self.assertEqual(
+            (result["inputs_before_launch"], result["inputs"]), ("unknown", "unknown")
+        )
+
     def test_input_changes_and_live_logs(self):
         self.start(
             'print("ready",flush=True)\nPath("started").touch()\nwhile not Path("done").exists(): time.sleep(.03)'
@@ -447,6 +484,7 @@ while time.monotonic()<end:
         r = self.result()
         self.assertEqual(r["state"], "succeeded")
         self.assertEqual(r["inputs"], "changed")
+        self.assertEqual(r["inputs_before_launch"], "unchanged")
 
     def test_cancellation_before_launch_never_executes(self):
         (self.job / "cancel").touch()
@@ -455,6 +493,9 @@ while time.monotonic()<end:
         self.assertFalse((self.root / "ran").exists())
         self.assertEqual(r["state"], "cancelled")
         self.assertNotIn("metrics", r)
+        self.assertEqual(
+            (r["inputs_before_launch"], r["inputs"]), ("unknown", "unknown")
+        )
         self.assertIsNone(r["exit_code"])
 
     def test_failed_job_assignment_cannot_start_code(self):

@@ -165,7 +165,13 @@ function Inspect({ job, scope, list }) {
     h('div', { style: { ...row, ...muted } },
       `Root exit: ${Number.isInteger(job.exit_code) ? job.exit_code : '—'}`,
       h('span', { style: !active(job) && !job.tree_empty ? warning : undefined }, `Cleanup: ${cleanup}`)),
-    typeof job.inputs === 'string' && h('div', { style: muted }, `Sampled inputs: ${job.inputs}`),
+    job.leftovers_ended === true && h('div', { style: warning }, 'Switchyard stopped remaining workers.'),
+    typeof job.inputs === 'string' && h('div', { style: { ...muted, marginTop: 6 } },
+      h('strong', null, 'Sampled inputs'),
+      typeof job.inputs_before_launch === 'string' && h('div', {
+        style: job.inputs_before_launch === 'changed' ? warning : undefined,
+      }, `Approval → start: ${job.inputs_before_launch}`),
+      h('div', { style: job.inputs === 'changed' ? warning : undefined }, `Start → finish: ${job.inputs}`)),
     cancellable(job) && h(Cancel, { job, scope, list }),
     h(Logs, { job, scope }))
 }
