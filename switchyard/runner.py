@@ -9,6 +9,9 @@ import uuid
 from pathlib import Path
 
 
+RECIPES = ("unittest", "npm-test", "npm-build", "vitest", "playwright")
+
+
 def recipe():
     return [
         sys.executable,
@@ -80,7 +83,7 @@ def npm_recipe(root, node, name, manifest):
 def resolve(root, name="unittest", executable=""):
     if name == "unittest":
         return Recipe(name, tuple(recipe()))
-    if name not in ("npm-test", "npm-build", "vitest", "playwright"):
+    if name not in RECIPES:
         raise ValueError("Unknown Switchyard recipe")
     node = local_file(Path(executable))
     if node.name.lower() != "node.exe":

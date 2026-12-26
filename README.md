@@ -1,6 +1,6 @@
-# Switchyard · Windows runner 0.3.2
+# Switchyard · Windows runner 0.4.0
 
-Development build for **one trusted local Hermes profile and one project**, not a queue. Run the isolated test below before considering a pilot. It does not install anything into your profile. Do not point it at untrusted code: all recipes execute project code under your Windows account. Job Objects manage lifetime, not security isolation.
+Run checks in **trusted local worktrees** from one Windows Hermes profile. Each run needs your approval. This development build is not a queue. Run the isolated test below before considering a pilot. It does not install anything into your profile. Do not point it at untrusted code: all recipes execute project code under your Windows account. Job Objects manage lifetime, not security isolation.
 
 ## Try it without enabling it
 
@@ -16,9 +16,10 @@ For only the end-to-end Hermes exercise: `python -B -X utf8 -m unittest tests.te
 
 ## What it does
 
-`switchyard_run` has no command parameter. Only the operator-configured project is eligible. It requests a fresh decision identifying the full interpreter, flags, worktree and limit. The default recipe is `python -I -B -X utf8 -m unittest discover -s tests`. Use an ordinary project whose tests can run with this isolated interpreter; it does not activate project virtual environments or install dependencies. Non-local backends and missing terminal grants are refused. The plugin expects an interactive approval-capable surface with an actual approval event. If the host silently skips approvals it will not authorize test execution. Choose **once** when prompted; any remembered approval is specific to that single submission.
+`switchyard_run` has no command parameter. It accepts only the projects and recipes you configure. It requests a fresh decision identifying the full interpreter, flags, worktree and limit. The default recipe is `python -I -B -X utf8 -m unittest discover -s tests`. Use an ordinary project whose tests can run with this isolated interpreter; it does not activate project virtual environments or install dependencies. Non-local backends and missing terminal grants are refused. The plugin expects an interactive approval-capable surface with an actual approval event. If the host silently skips approvals it will not authorize test execution. Choose **once** when prompted; any remembered approval is specific to that single submission.
 
-- `switchyard_run()` requests a finite background terminal process and returns a job ID plus a Hermes process ID. A launch receipt is not success. New requests start separately, not in a queue. Do not resubmit to check progress.
+- `switchyard_projects()` lists the mode, project names and allowed recipes. It does not return paths, open worktrees or check dependencies. A listed recipe can still fail its launch checks.
+- `switchyard_run(project="web", recipe="vitest")` in registry mode, or `switchyard_run()` in single-project mode, requests a finite background terminal process. The receipt identifies the project, recipe, job ID and Hermes process ID. A launch receipt is not success. New requests start separately, not in a queue. Do not resubmit to check progress.
 - `switchyard_status(job_id)` reads execution state, exit code, output completeness, cleanup and input evidence. `starting`, `running` and `stopping` are not final. The 60-second startup window starts at approval, not when you received the prompt. A supervisor that has already lost its lock gets no grace period. `cleanup_unverified` means do not assume success or retry automatically. Inspect the isolated process and activity before intervening. For Python, input samples cover relative names and bytes of Python files under `tests`, not all application code. See the Node scope below.
 - `switchyard_logs(job_id)` reads the last 64 KiB of each stream, decoded as UTF-8 with replacement and passed through Hermes redaction. `stdout_truncated` and `stderr_truncated` on logs and status are separate from pipe EOF (`output_complete`). Redaction cannot guarantee secret removal. Use non-sensitive tests. Raw bounded tails and run metadata stay on disk in the profile's `plugin-data/switchyard/jobs` directory until manually removed. Do not share that folder. Never remove an active job directory.
 - `switchyard_cancel(job_id)` requests tree termination, not a graceful save. Check status for `tree_empty` and `cancelled`. Only the same session can inspect or cancel through these tools; the operating system account itself can read its files. A routed Stop event cancels matching session-key jobs. An interrupted turn-end event or finalization cancels matching session IDs. Normal turn completion does not cancel background work. When no active turn is available to interrupt, use `switchyard_cancel`. An idle window close without a session event is not a cancellation signal.
@@ -76,9 +77,28 @@ Install the package with `desktop/plugin.js` inside `switchyard/` and enable the
 
 Zero is measured; `null` means unavailable. A missing finish means a partial sample, including a last live snapshot after supervisor loss. Older records and jobs stopped before launch may have no `metrics`. Use state and `tree_empty`, not counters, to judge completion.
 
-## Choose one recipe
+## Configure trusted projects
 
-The operator sets `plugins.entries.switchyard.settings.recipe`, not the agent. For Node recipes, also set `plugins.entries.switchyard.settings.node_executable` to a trusted absolute path, e.g. `C:/Program Files/nodejs/node.exe`. The selected root must have `package.json` and already-installed dependencies. Use a stable, standalone checkout, not a workspace package or a junction to another directory. No downloads or installation by the runner. A direct CLI must be a regular local file at the path shown; symlink-based installs are unsupported. The integration suite itself requires Node with its bundled npm on PATH in addition to the Python prerequisites.
+In both modes, Switchyard requires the full resolved worktree path to use only Unicode letters and numbers, ordinary spaces and `/\:_-.~+@=,` for Hermes terminal compatibility. An apostrophe in a parent folder, for example, blocks that selection before approval. Configure a checkout under a supported path. Discovery and other projects are unaffected.
+
+**Single project:** leave `plugins.entries.switchyard.settings.projects` absent. Switchyard uses `project` and `recipe` as before. Discovery returns mode `single` and an unnamed entry (`name: null`), or no entries if no project is set. Call `switchyard_run()` without arguments.
+
+**Registry:** set `projects` to a list in the selected profile. For example, from Git Bash with two trusted checkouts, replace the paths below:
+
+```bash
+hermes config set plugins.entries.switchyard.settings.projects '[{"name":"api","path":"C:/work/api","recipes":["unittest"]},{"name":"web","path":"C:/work/web","recipes":["vitest","npm-build"]}]'
+```
+
+Ask “List my Switchyard projects, then request Vitest for web.” The agent can list and select, not edit this registry through Switchyard. It must supply **both** a name and an allowed recipe, even with one entry. It cannot pass a directory, command, flags or a custom recipe. Check the worktree and command in the approval prompt before approving once.
+
+- Use a unique short name (1–48 lowercase ASCII letters, digits, `_` or `-`, starting with a letter), a distinct absolute local directory and a nonempty list of distinct built-in recipes. Use direct paths, not junctions, `..`, drive roots or network shares. Registry path validation uses Windows Python 3.13 or newer.
+- A malformed entry blocks the registry. An empty list (`[]`) disables launches. Neither falls back to the legacy settings. **Removing the `projects` setting** restores single-project mode, including any previous `project` and `recipe` values. `timeout_seconds` and `node_executable` are shared across projects.
+- Changing the selected path or withdrawing the selected recipe while approval is pending invalidates that request. List again and make a fresh request. Changing settings does not stop already approved runs. Use cancellation instead.
+- Desktop shows the submitted name and recipe in the list, details and cancellation prompt. Renaming a project does not relabel history. Single-project and older jobs show only the recipe. The pane cannot edit settings or launch checks.
+
+## Built-in recipes
+
+The operator chooses which checks to allow. For Node recipes, also set `plugins.entries.switchyard.settings.node_executable` to a trusted absolute path, e.g. `C:/Program Files/nodejs/node.exe`. The selected root must have `package.json` and already-installed dependencies. Use a stable, standalone checkout, not a workspace package or a junction to another directory. No downloads or installation by the runner. A direct CLI must be a regular local file at the path shown; symlink-based installs are unsupported. The integration suite itself requires Node with its bundled npm on PATH in addition to the Python prerequisites.
 
 | Setting | Actual workload |
 |---|---|

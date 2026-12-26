@@ -10,31 +10,41 @@ from pathlib import Path
 
 from hermes_sdk import Plugin, ToolCall, hooks
 
-from . import duplicates, panel, runner
+from . import duplicates, panel, registry, runner
 
 plugin = Plugin()
 
 
-def project(services):
+def require_local(services):
     if (
         sys.platform != "win32"
         or services.host_settings.get("terminal.backend") != "local"
     ):
         raise ValueError("Switchyard requires a local Windows terminal")
-    path = Path(services.settings.get("project", "") or "")
-    if not path.is_absolute() or path.drive.startswith("\\\\"):
-        raise ValueError("Configure one absolute local project first")
+
+
+def resolve_project(services, project, recipe):
+    require_local(services)
+    path, name = registry.select(services.settings, project, recipe)
     root = path.resolve(strict=True)
+    if project is not None and root != path:
+        raise ValueError("Choose a direct worktree path, not a redirected directory")
     if root.drive.startswith("\\\\"):
         raise ValueError("Expected a local project")
     if services.policy.check_read(root) or services.policy.check_write(root):
         raise ValueError("Hermes policy rejected this worktree")
+    # Match Hermes terminal workdir support before asking for a one-shot grant.
+    if not all(ch.isalnum() or ch in r"/\:_-.~ +@=," for ch in root.as_posix()):
+        raise ValueError(
+            "Unsupported character in the worktree path. Configure a checkout "
+            "using letters, numbers, spaces, hyphens or underscores for folder names."
+        )
     seconds = int(services.settings.get("timeout_seconds", 300))
     if not 1 <= seconds <= 3600:
         raise ValueError("Invalid timeout")
     plan = runner.resolve(
         root,
-        services.settings.get("recipe", "unittest"),
+        name,
         services.settings.get("node_executable", ""),
     )
     if plan.preview and services.redaction.redact(plan.preview) != plan.preview:
@@ -51,11 +61,13 @@ class Launch:
     plan: runner.Recipe
     identity: list
     hints: duplicates.Hints
+    project: str | None
     approved_sample: tuple[float, str | None] | None = None
 
     def current(self, services):
         try:
-            return project(services) == (
+            recipe = self.plan.name if self.project is not None else None
+            return resolve_project(services, self.project, recipe) == (
                 self.root,
                 self.seconds,
                 self.plan,
@@ -79,8 +91,9 @@ def check(ctx, event):
         return
     if launch.session != event.session_id or not launch.current(ctx.services):
         return hooks.ToolBlock("Worktree, recipe or owner changed; submit a new run")
+    label = f"{launch.project} / " if launch.project else ""
     reason = (
-        f"Switchyard {launch.plan.name}: {launch.plan.preview} "
+        f"Switchyard {label}{launch.plan.name}: {launch.plan.preview} "
         f"run {shlex.join(launch.plan.argv)} in {launch.root} "
         f"(executes project code; {launch.seconds}s). One run only."
     )
@@ -193,25 +206,44 @@ def jobs(services):
 
 
 @plugin.tool
-def switchyard_run(call: ToolCall):
-    """Request a single approved Windows check for the configured trusted project."""
+def switchyard_projects(call: ToolCall):
+    """List configured project names and allowed recipes without opening projects or running checks."""
     if not call.session_id or call.interrupted:
         return {"error": "No active session"}
     try:
-        root, seconds, plan, identity = project(call.services)
+        require_local(call.services)
+        mode, projects = registry.load(call.services.settings)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    return {
+        "mode": mode,
+        "projects": [{"name": p.name, "recipes": list(p.recipes)} for p in projects],
+    }
+
+
+@plugin.tool
+def switchyard_run(
+    call: ToolCall, project: str | None = None, recipe: str | None = None
+):
+    """Request one approved Windows check. Supply both name and recipe from switchyard_projects in registry mode; omit both in single-project mode."""
+    if not call.session_id or call.interrupted:
+        return {"error": "No active session"}
+    try:
+        root, seconds, plan, identity = resolve_project(call.services, project, recipe)
     except (OSError, ValueError, TypeError) as exc:
         return {"error": str(exc)}
     folder = jobs(call.services)
     hints = duplicates.find(folder, call.session_id, root, seconds, plan, identity)
     job = folder / uuid.uuid4().hex
     job.mkdir(parents=True)
+    labels = {"project": project, "recipe": plan.name}
     runner.publish(
         job / "session.json",
-        {"session": call.session_id, "key": call.session.key, "recipe": plan.name},
+        {"session": call.session_id, "key": call.session.key, **labels},
     )
     argv = runner.command(job, root, seconds, plan)
     command = shlex.join([part.replace("\\", "/") for part in argv])
-    launch = Launch(job, call.session_id, root, seconds, plan, identity, hints)
+    launch = Launch(job, call.session_id, root, seconds, plan, identity, hints, project)
     with _lock:
         _pending[command] = launch
     try:
@@ -235,7 +267,7 @@ def switchyard_run(call: ToolCall):
         ):
             refusal = record_refusal(launch, argv)
             if refusal:
-                return refusal
+                return {**labels, **refusal}
         return {"error": "Hermes did not confirm launch", "detail": str(reply)[:500]}
     if not (job / "grant.json").exists():
         return {
@@ -245,6 +277,7 @@ def switchyard_run(call: ToolCall):
         (job / "cancel").touch()
     return {
         "job_id": job.name,
+        **labels,
         "possible_duplicates": hints.matches,
         "recent_approvals": hints.recent,
         "process": reply["session_id"],
@@ -256,18 +289,20 @@ def switchyard_run(call: ToolCall):
 @plugin.tool
 def switchyard_status(call: ToolCall, job_id: str):
     """Read state, resource metrics, input evidence and cleanup for a job in this session."""
-    job = panel.owned(call, job_id)
+    job, metadata = panel.owned(call, job_id)
     if not job:
         return {"error": "Unknown job"}
     return {
-        k: v for k, v in runner.status(job).items() if k not in ("stdout", "stderr")
+        k: v
+        for k, v in panel.labeled_status(job, metadata).items()
+        if k not in ("stdout", "stderr")
     }
 
 
 @plugin.tool
 def switchyard_logs(call: ToolCall, job_id: str):
     """Read labeled, redacted stdout and stderr tails for this session's run."""
-    job = panel.owned(call, job_id)
+    job, _ = panel.owned(call, job_id)
     if not job:
         return {"error": "Unknown job"}
     result = runner.status(job)
@@ -283,7 +318,7 @@ def switchyard_logs(call: ToolCall, job_id: str):
 @plugin.tool
 def switchyard_cancel(call: ToolCall, job_id: str):
     """Request cancellation. A stopping response is not confirmation that cleanup finished."""
-    job = panel.owned(call, job_id)
+    job, _ = panel.owned(call, job_id)
     if not job:
         return {"error": "Unknown job"}
     if not (job / "result.json").exists():

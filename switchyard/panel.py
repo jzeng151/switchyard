@@ -25,16 +25,25 @@ def owner(job, session):
 
 def owned(call, job_id):
     if not isinstance(job_id, str) or not re.fullmatch("[a-f0-9]{32}", job_id):
-        return None
+        return None, None
     job = call.services.data_dir / "jobs" / job_id
-    return job if owner(job, call.session_id) else None
+    metadata = owner(job, call.session_id)
+    return (job, metadata) if metadata else (None, None)
+
+
+def labeled_status(job, metadata):
+    record = runner.status(job)
+    record.setdefault("recipe", metadata.get("recipe", "check"))
+    record["project"] = metadata.get("project")
+    return record
 
 
 def summary(job, metadata, issued):
-    record = runner.status(job)
+    record = labeled_status(job, metadata)
     return {
         "job_id": job.name,
-        "recipe": record.get("recipe", metadata.get("recipe", "check")),
+        "project": record["project"],
+        "recipe": record["recipe"],
         "submitted_at_unix_s": issued,
         "possible_duplicates": [],
         **{

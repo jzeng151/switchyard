@@ -14,6 +14,12 @@ PLUGIN = Path(__file__).resolve().parents[1] / "switchyard"
 
 class Hermes(unittest.TestCase):
     def test_checked_dispatch_in_isolated_home(self):
+        self.run_isolated("fixture")
+
+    def test_project_registry_in_isolated_home(self):
+        self.run_isolated("registry")
+
+    def run_isolated(self, scenario):
         scratch = Path(os.environ["HERMES_HOME"]) / "cache/scratch"
         scratch.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=scratch, prefix="sy-") as wd:
@@ -52,7 +58,7 @@ class Hermes(unittest.TestCase):
                 MSYS2_ARG_CONV_EXCL="*",
             )
             p = subprocess.run(
-                [sys.executable, "-B", __file__, "fixture"],
+                [sys.executable, "-B", __file__, scenario],
                 cwd=wd,
                 env=env,
                 timeout=110,
@@ -288,6 +294,184 @@ def exercise_npm(root, call, prompts, status, configure):
     print("npm: refused edited lifecycle, fresh approval ran in order", flush=True)
 
 
+def exercise_registry(root, call, session, prompts, status, configure, deny):
+    from tools.terminal_tool import set_approval_callback
+    from terminal_backends.process_registry import process_registry
+    import shutil
+
+    def approve(command, desc, **kwargs):
+        prompts.append(desc)
+        return "once"
+
+    key = "plugins.entries.switchyard.settings.projects"
+    unsupported = root.with_name("Lee's 雪") / "service"
+    other = root.with_name("Lees 雪") / "service"
+    shutil.copytree(root, unsupported)
+    set_approval_callback(approve)
+    assert call("run", project="api", recipe="unittest").get("error")
+    configure("plugins.entries.switchyard.settings.project", unsupported.as_posix())
+    assert call("projects") == {
+        "mode": "single",
+        "projects": [{"name": None, "recipes": ["unittest"]}],
+    }
+    single = [call("run") for _ in range(2)]
+    configure("plugins.entries.switchyard.settings.project", root.as_posix())
+    projects = [
+        {"name": "api", "path": root.as_posix(), "recipes": ["unittest", "vitest"]},
+        {"name": "web", "path": other.as_posix(), "recipes": ["unittest"]},
+    ]
+    with_unsupported = [projects[0], dict(projects[1], path=unsupported.as_posix())]
+    configure(key, json.dumps(with_unsupported))
+    visible = call("projects")
+    assert visible == {
+        "mode": "registry",
+        "projects": [
+            {"name": entry["name"], "recipes": entry["recipes"]} for entry in projects
+        ],
+    }, visible
+    registry = [call("run", project="web", recipe="unittest") for _ in range(2)]
+    history = panel(session, "list")["jobs"]
+    assert not prompts and not history, (len(prompts), history, single, registry)
+    assert not any(Path(os.environ["HERMES_HOME"]).glob("**/jobs/*/session.json"))
+    assert not (unsupported / "launched").exists()
+    for reply in single + registry:
+        assert "worktree path" in reply.get("error", ""), reply
+        assert "Lee" not in str(reply)
+
+    set_approval_callback(deny)
+    configure(key, json.dumps(projects))
+    assert (
+        call("projects") == visible
+    )  # The corrected checkout need not exist to list it.
+    shutil.copytree(unsupported, other)
+    configure(
+        "plugins.entries.switchyard.settings.node_executable",
+        Path(shutil.which("node.exe")).as_posix(),
+    )
+    (root / "package.json").write_text("{}")
+    cli = root / "node_modules/vitest/vitest.mjs"
+    cli.parent.mkdir(parents=True)
+    cli.write_text('console.log("fixture vitest", ...process.argv.slice(2))')
+    for args in (
+        {},
+        {"project": "api"},
+        {"recipe": "unittest"},
+        {"project": root.as_posix(), "recipe": "unittest"},
+        {"project": "web", "recipe": "vitest"},
+        {"project": "api", "recipe": "unittest", "command": "ignored"},
+    ):
+        assert call("run", **args).get("error"), args
+    assert not prompts
+    request = {"project": "api", "recipe": "unittest"}
+    assert call("run", **request).get("error") and "api" in prompts[-1]
+    assert not panel(session, "list")["jobs"]
+
+    for altered in (
+        [],
+        [projects[1]],
+        [dict(projects[0], path=other.as_posix())],
+        [dict(projects[0], recipes=["vitest"])],
+    ):
+        configure(key, json.dumps(projects))
+
+        def edit(command, desc, **kwargs):
+            prompts.append(desc)
+            configure(key, json.dumps(altered))
+            return "once"
+
+        set_approval_callback(edit)
+        before = len(prompts)
+        refused = call("run", **request)
+        assert "error" in refused and len(prompts) == before + 1, refused
+        assert not panel(session, "list")["jobs"]
+        assert not any((p / "launched").exists() for p in (root, other))
+
+    set_approval_callback(approve)
+    configure(key, json.dumps(with_unsupported))
+    receipts = []
+    for name, recipe, path in (
+        ("api", "unittest", root),
+        ("web", "unittest", other),
+        ("api", "vitest", root),
+    ):
+        if name == "web":
+            configure(key, json.dumps(projects))
+        before = len(prompts)
+        reply = call("run", project=name, recipe=recipe)
+        assert reply.get("project") == name and reply.get("recipe") == recipe, reply
+        assert len(prompts) == before + 1 and f"{name} / {recipe}" in prompts[-1]
+        assert path.name in prompts[-1] and not reply["possible_duplicates"]
+        job = reply["job_id"]
+        assert process_registry.wait(reply["process"], timeout=12)["exit_code"] == 0
+        info = status(job, ["succeeded"])
+        assert (
+            info["project"] == name and info["recipe"] == recipe and info["tree_empty"]
+        )
+        if recipe == "unittest":
+            assert (path / "launched").exists()
+            (path / "launched").unlink()
+        else:
+            assert (
+                "fixture vitest run --maxWorkers=2"
+                in call("logs", job_id=job)["stdout"]
+            )
+        receipts.append((job, name, recipe))
+    configure(key, "[]")
+    assert call("projects") == {"mode": "registry", "projects": []}
+    assert call("run").get("error") and call("run", **request).get("error")
+    rows = panel(session, "list")["jobs"]
+    assert sorted((j["job_id"], j["project"], j["recipe"]) for j in rows) == sorted(
+        receipts
+    )
+    assert not panel("other", "list")["jobs"]
+    assert call("status", job_id=job)["project"] == "api"
+    assert call("cancel", job_id=job)["project"] == "api"
+    configure(key, json.dumps([projects[0]]))
+    assert call("run").get("error")
+    assert len(prompts) == before + 1
+    configure(key, json.dumps(projects))
+    exercise_registry_overlap(root, other, call, session, status)
+
+
+def exercise_registry_overlap(root, other, call, session, status):
+    from terminal_backends.process_registry import process_registry
+
+    for path in (root, other):
+        (path / "tests/test_case.py").write_text(
+            "import time, unittest\nfrom pathlib import Path\n"
+            "class Held(unittest.TestCase):\n def test_held(self):\n"
+            "  Path('ready').touch()\n  until=time.monotonic()+20\n"
+            "  while not Path('release').exists() and time.monotonic()<until: time.sleep(.03)\n"
+        )
+    started = []
+    try:
+        for project, path in (("api", root), ("web", other)):
+            reply = call("run", project=project, recipe="unittest")
+            started.append(reply)
+            assert not reply["possible_duplicates"] and not reply["recent_approvals"]
+            until = time.monotonic() + 10
+            while not (path / "ready").exists():
+                assert time.monotonic() < until, reply
+                time.sleep(0.05)
+        first, second = [item["job_id"] for item in started]
+        rows = {j["job_id"]: j for j in panel(session, "list")["jobs"]}
+        for job in (first, second):
+            assert (
+                rows[job]["state"] == "running" and not rows[job]["possible_duplicates"]
+            )
+        assert panel(session, "cancel", job_id=second)["project"] == "web"
+        assert status(second, ["cancelled"])["tree_empty"]
+        assert call("status", job_id=first)["state"] == "running"
+        (root / "release").touch()
+        assert status(first, ["succeeded"])["project"] == "api"
+    finally:
+        for path in (root, other):
+            (path / "release").touch(exist_ok=True)
+        for item in started:
+            if "process" in item:
+                process_registry.wait(item["process"], timeout=8)
+
+
 def exercise():
     # Never run test-only configuration or approval callbacks in a live profile.
     tmp = Path.cwd()
@@ -350,6 +534,23 @@ def exercise():
         return choice
 
     set_approval_callback(answer)
+
+    def status(job, states):
+        until = time.monotonic() + 15
+        while True:
+            a = call("status", job_id=job)
+            if a.get("state") in states:
+                return a
+            if "error" in a or time.monotonic() >= until:
+                raise AssertionError(str(a)[:500])
+            time.sleep(0.08)
+
+    if sys.argv[1:] == ["registry"]:
+        exercise_registry(
+            root, call, session, prompts, status, set_config_value, answer
+        )
+        print("integration OK")
+        return
     denied = call("run")
     print("denied", str(denied)[:240], flush=True)
     assert (
@@ -367,16 +568,6 @@ def exercise():
     accepted = call("run")
     print("accepted", str(accepted)[:550], flush=True)
     assert accepted["job_id"] != refused and len(prompts) > previous
-
-    def status(job, states):
-        until = time.monotonic() + 15
-        while True:
-            a = call("status", job_id=job)
-            if a.get("state") in states:
-                return a
-            if "error" in a or time.monotonic() >= until:
-                raise AssertionError(str(a)[:500])
-            time.sleep(0.08)
 
     info = status(accepted["job_id"], ["succeeded"])
     print("normal", str(info)[:220], flush=True)
@@ -570,5 +761,5 @@ def exercise():
     print("integration OK")
 
 
-if __name__ == "__main__" and sys.argv[1:] == ["fixture"]:
+if __name__ == "__main__" and sys.argv[1:] in (["fixture"], ["registry"]):
     exercise()

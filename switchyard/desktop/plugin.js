@@ -66,6 +66,7 @@ async function request({ route, sessionId }, action, jobId) {
 const cancellable = job => job?.state === 'starting' || job?.state === 'running'
 const active = job => cancellable(job) || job.state === 'stopping'
 const validId = id => typeof id === 'string' && /^[a-f0-9]{32}$/.test(id)
+const jobLabel = job => identifier(job.project) ? `${job.project} / ${job.recipe}` : job.recipe
 const validJob = job => validId(job?.job_id) && typeof job.recipe === 'string' && typeof job.state === 'string'
 const duplicates = job => Array.isArray(job.possible_duplicates) ? job.possible_duplicates.filter(validId) : []
 const short = id => id.slice(0, 8)
@@ -145,7 +146,7 @@ function JobRow({ job, selected, onClick }) {
       backgroundColor: selected ? 'var(--ui-bg-quaternary)' : undefined,
     },
   },
-  h('span', { style: row }, h('strong', null, job.recipe), status(job)),
+  h('span', { style: row }, h('strong', null, jobLabel(job)), status(job)),
   h('span', { style: { ...row, ...muted } }, h('code', null, short(job.job_id)),
     `${clock(job.submitted_at_unix_s)} · ${seconds(job.metrics?.elapsed_seconds)}`),
   duplicates(job).length > 0 && h('span', { style: { ...muted, ...warning } }, 'Possible duplicate'))
@@ -156,7 +157,7 @@ function Inspect({ job, scope, list }) {
   const cleanup = job.tree_empty === true ? 'tree empty' : job.tree_empty === false ? 'tree not empty'
     : active(job) ? 'pending' : 'unverified'
   return h('section', { style: { borderTop: rule, marginTop: 10, paddingTop: 10 } },
-    h('div', { style: row }, h('strong', null, job.recipe), status(job)),
+    h('div', { style: row }, h('strong', null, jobLabel(job)), status(job)),
     h('code', { style: { ...muted, userSelect: 'text' } }, job.job_id),
     matches.length > 0 && h('div', { style: { ...muted, marginTop: 8 } },
       h('strong', { style: warning }, 'Possible duplicate: '), matches.map(short).join(', '),
@@ -213,7 +214,7 @@ function Cancel({ job, scope, list }) {
   return h('div', { style: { marginTop: 10 } },
     step === 'error' && note('Could not confirm cancellation. Check the job status before retrying.'),
     step === 'confirm' ? h('div', { role: 'group', 'aria-label': 'Confirm cancellation' },
-      h('p', { style: { marginBottom: 8 } }, `Stop ${job.recipe} (${short(job.job_id)}) and its child processes? Unsaved work may be lost.`),
+      h('p', { style: { marginBottom: 8 } }, `Stop ${jobLabel(job)} (${short(job.job_id)}) and its child processes? Unsaved work may be lost.`),
       h('div', { style: row }, button('Keep running', () => setStep('idle')),
         button('Confirm cancel', confirm, 'destructive')))
       : button('Cancel job', () => setStep('confirm'), 'destructiveOutline'))
