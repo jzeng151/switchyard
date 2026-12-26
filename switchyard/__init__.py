@@ -11,7 +11,7 @@ from pathlib import Path
 
 from hermes_sdk import Plugin, ToolCall, hooks
 
-from . import runner
+from . import duplicates, runner
 
 plugin = Plugin()
 
@@ -51,6 +51,7 @@ class Launch:
     seconds: int
     plan: runner.Recipe
     identity: list
+    hints: duplicates.Hints
 
     def current(self, services):
         try:
@@ -83,6 +84,19 @@ def check(ctx, event):
         f"run {shlex.join(launch.plan.argv)} in {launch.root} "
         f"(executes project code; {launch.seconds}s). One run only."
     )
+    if launch.hints.recent:
+        prior = ", ".join(j[:8] for j in launch.hints.recent[:3])
+        reason = (
+            f"Possible duplicate: recent approval in this chat for the same recipe ({prior}). "
+            "Inputs not compared. Approving starts a separate run.\n" + reason
+        )
+    if launch.hints.matches:
+        prior = ", ".join(j[:8] for j in launch.hints.matches[:3])
+        reason = (
+            f"Possible duplicate: {prior} in this chat. "
+            "Same recipe and sampled inputs. Approving starts a separate run.\n"
+            + reason
+        )
     return hooks.RequestApproval(
         message=reason, rule_key="switchyard:" + launch.job.name
     )
@@ -125,14 +139,16 @@ def switchyard_run(call: ToolCall):
         root, seconds, plan, identity = project(call.services)
     except (OSError, ValueError, TypeError) as exc:
         return {"error": str(exc)}
-    job = jobs(call.services) / uuid.uuid4().hex
+    folder = jobs(call.services)
+    hints = duplicates.find(folder, call.session_id, root, seconds, plan, identity)
+    job = folder / uuid.uuid4().hex
     job.mkdir(parents=True)
     runner.publish(
         job / "session.json", {"session": call.session_id, "key": call.session.key}
     )
     argv = runner.command(job, root, seconds, plan)
     command = shlex.join([part.replace("\\", "/") for part in argv])
-    launch = Launch(job, call.session_id, root, seconds, plan, identity)
+    launch = Launch(job, call.session_id, root, seconds, plan, identity, hints)
     with _lock:
         _pending[command] = launch
     try:
@@ -158,6 +174,8 @@ def switchyard_run(call: ToolCall):
         (job / "cancel").touch()
     return {
         "job_id": job.name,
+        "possible_duplicates": hints.matches,
+        "recent_approvals": hints.recent,
         "process": reply["session_id"],
         "notification_requested": True,
         "notification_armed": reply.get("notify_on_complete", False),

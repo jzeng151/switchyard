@@ -23,6 +23,14 @@ For only the end-to-end Hermes exercise: `python -B -X utf8 -m unittest tests.te
 
 A dedicated Windows supervisor uses `PROC_THREAD_ATTRIBUTE_JOB_LIST` to attach the workload during `CreateProcessW`, passes only stdin/stdout/stderr handles, and keeps the kill-on-close job handle outside the workload. It never enumerates and kills by process name. If the root exits with active workers it allows a short grace period before terminating leftovers, preserving the root code and recording cleanup. If the supervisor itself dies the job handle closing is a backstop; missing durable evidence is reported conservatively. A held execution lease is distinct from a completed result. The execution limit and Cancel stay active during the grace period. The supervisor reports 124 for timeout or 130 for cancellation even if the original test process exited zero; status preserves the original code separately. An incomplete capture or unverified shutdown returns 125. Check the job result before interpreting a completion event.
 
+## Check for duplicate work
+
+If you’re about to start a check that may already be running in this chat, the approval prompt shows **Possible duplicate** and the earlier job’s short ID. Reject the new request to leave the original alone. Approve it to start a separate job with its own logs and cancellation. The launch receipt’s `possible_duplicates` field contains the full matching IDs observed before approval; the other job may have finished while you were deciding.
+
+Matching compares the configured worktree and its directory identity, effective recipe and arguments, time limit, recipe evidence and sampled source fingerprint. It only considers running jobs in this session. A new request checks the sampled files again. For a rapid repeat, **Inputs not compared** means the same recipe was just approved but there is no launch sample yet. The receipt lists those IDs separately in `recent_approvals`, not as sampled matches. Missing evidence or a job launched before this feature can mean **no warning**. Two simultaneous requests can miss each other before launch.
+
+The sample does not cover every dependency, environment variable or test input. A match is a reason to look, not evidence that the two runs would have the same result. Switchyard never skips, joins, cancels or reuses a check based on a match.
+
 ## Read a run’s resource use
 
 `switchyard_status(job_id)` includes `metrics` for the owned Windows Job Object, not the supervisor or other jobs. Live snapshots are best effort. The supervisor saves and prints a final sample after tree shutdown, including failures, timeouts and cancellations.

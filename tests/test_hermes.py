@@ -77,6 +77,7 @@ class Hermes(unittest.TestCase):
                             "close result",
                             "kill result",
                             "desktop-stop result",
+                            "duplicates:",
                             "npm:",
                             "nonlocal",
                             "integration OK",
@@ -84,6 +85,57 @@ class Hermes(unittest.TestCase):
                     )
                 )
             )
+
+
+def exercise_duplicates(root, source, call, prompts, wait_for, status):
+    from terminal_backends.process_registry import process_registry
+
+    gate = root / "release-pair"
+    source.write_text(
+        "import time,unittest,os\nfrom pathlib import Path\n"
+        "class Pair(unittest.TestCase):\n def test_it(self):\n"
+        '  print("held",flush=True)\n'
+        '  Path(str(os.getpid())+".pair").touch()\n'
+        "  until=time.monotonic()+20\n"
+        '  while not Path("release-pair").exists() and time.monotonic()<until: time.sleep(.03)\n'
+    )
+    created = []
+
+    def start():
+        reply = call("run")
+        assert "job_id" in reply, reply
+        created.append(reply)
+        wait_for(lambda: len(list(root.glob("*.pair"))) == len(created))
+        return reply["job_id"]
+
+    try:
+        first = start()
+        assert "Possible duplicate" not in prompts[-1]
+        second = start()
+        assert "Possible duplicate" in prompts[-1] and first[:8] in prompts[-1], (
+            prompts[-1]
+        )
+        assert first != second
+        assert first in created[-1]["possible_duplicates"]
+        assert call("cancel", job_id=second)["state"] in ("stopping", "cancelled")
+        assert status(second, ["cancelled"])["tree_empty"]
+        assert call("status", job_id=first)["state"] == "running"
+        source.write_text(source.read_text() + "# edited between requests\n")
+        third = start()
+        assert "Possible duplicate" not in prompts[-1] and not created[-1].get(
+            "possible_duplicates"
+        )
+        gate.touch()
+        assert status(first, ["succeeded"])["inputs"] == "changed"
+        assert status(third, ["succeeded"])["inputs"] == "unchanged"
+        print(
+            "duplicates: matching checks both launched, one cancelled, edit distinguished",
+            flush=True,
+        )
+    finally:
+        gate.touch(exist_ok=True)
+        for launch in created:
+            process_registry.wait(launch["process"], timeout=8)
 
 
 def exercise_npm(root, call, prompts, status, configure):
@@ -276,6 +328,7 @@ def exercise():
                 raise AssertionError("no event before deadline")
             time.sleep(0.03)
 
+    exercise_duplicates(root, source, call, prompts, wait_for, status)
     worker = "import time,os,sys\nfrom pathlib import Path\np=Path(sys.argv[1]);p.with_suffix('.pid').write_text(str(os.getpid()))\nuntil=time.monotonic()+23\nwhile time.monotonic()<until:\n for suffix in ['ready','probe','beforestop']:\n  if Path(suffix).exists():p.with_suffix('.'+suffix).touch()\n time.sleep(.03)\n"
     (root / "worker.py").write_text(worker)
     source.write_text(
