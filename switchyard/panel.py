@@ -44,7 +44,9 @@ def summary(job, metadata, issued):
                 "exit_code",
                 "tree_empty",
                 "metrics",
+                "inputs_before_launch",
                 "inputs",
+                "leftovers_ended",
                 "output_complete",
             )
             if key in record

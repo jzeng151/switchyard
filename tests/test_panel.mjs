@@ -233,3 +233,16 @@ test('summary and run times remain separated when Desktop lays out a narrow pane
   assert.match(row.textContent, / · 4\.25 s/)
   assert.match(ui.container.textContent, /1 active · 1 shown · As of /)
 })
+
+test('distinguish prelaunch edits, execution edits and leftover cleanup without guessing about older runs', async t => {
+  const first = { ...done, state: 'succeeded', exit_code: 0, inputs_before_launch: 'changed', inputs: 'unchanged', leftovers_ended: true }
+  const legacy = { ...done, recipe: 'unittest', job_id: 'c'.repeat(32), inputs: 'changed' }
+  const ui = mount(t, method => method === 'plugin.switchyard.list' ? { jobs: [first, legacy] } : logs)
+  await ui.findByText(logs.stdout)
+  assert.match(ui.container.textContent, /Approval → start: changed/)
+  assert.match(ui.container.textContent, /Start → finish: unchanged/)
+  assert.match(ui.container.textContent, /stopped remaining workers/i)
+  fireEvent.click(ui.getByRole('button', { name: /unittest/ }))
+  await ui.findByText(/Start → finish: changed/)
+  assert.doesNotMatch(ui.container.textContent, /Approval → start|stopped remaining workers/i)
+})

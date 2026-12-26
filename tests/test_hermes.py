@@ -102,6 +102,11 @@ def check_history(session, ident, info, logs):
     row = page["jobs"][0]
     assert row["job_id"] == ident and row["recipe"] == "unittest"
     assert row["metrics"] == info["metrics"] and row["state"] == "succeeded"
+    assert (
+        info["inputs_before_launch"] == row.get("inputs_before_launch") == "unchanged"
+    ), row
+    assert row.get("leftovers_ended") is False
+    assert "approval_fingerprint" not in row
     assert row["submitted_at_unix_s"] > 0 and row["possible_duplicates"] == []
     assert not {"stdout", "stderr", "command", "session", "key"}.intersection(row)
     assert panel(session, "logs", job_id=ident) == logs

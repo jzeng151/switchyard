@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import duplicates
 import native
 import runner
-from inputs import fingerprint
+from inputs import compare, fingerprint
 
 
 class Tail:
@@ -203,14 +203,17 @@ def main():
                     exit_code=None,
                     output_complete=False,
                 )
-        end = fingerprint(root, name)
+        if "metrics" in result:
+            end = fingerprint(root, name)
+        else:
+            # No verified execution interval, e.g. cancelled before launch.
+            start = end = None
         result.update(
             recipe=name,
             start_fingerprint=start,
             end_fingerprint=end,
-            inputs="unknown"
-            if not start or not end
-            else ("unchanged" if start == end else "changed"),
+            inputs_before_launch=compare(grant.get("approval_fingerprint"), start),
+            inputs=compare(start, end),
         )
         runner.publish(job / "result.json", result)
     print(
@@ -218,6 +221,8 @@ def main():
         job.name,
         result["state"],
         result["exit_code"],
+        "before launch:",
+        result["inputs_before_launch"],
         "inputs:",
         result["inputs"],
         "tree empty:",

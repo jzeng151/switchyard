@@ -70,3 +70,9 @@ def fingerprint(root, name):
         return digest.hexdigest()
     except OSError:
         return None
+
+
+def compare(earlier, later):
+    if not earlier or not later:
+        return "unknown"
+    return "unchanged" if earlier == later else "changed"

@@ -14,7 +14,7 @@ else:  # Direct, isolated supervisor invocation.
     import runner
 
 
-_UNAVAILABLE = (OSError, ValueError, KeyError, TypeError, RecursionError)
+_UNAVAILABLE = (OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError)
 
 
 def _read(path):
