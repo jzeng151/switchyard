@@ -1,0 +1,97 @@
+name: Switchyard CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: switchyard-ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  quality:
+    name: Lint and Desktop panel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.5'
+          enable-cache: false
+      - name: Check Python lint and formatting
+        run: |
+          uvx --from ruff==0.15.10 ruff check .
+          uvx --from ruff==0.15.10 ruff format --check .
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install panel test dependencies
+        run: npm ci --prefix tests/panel --ignore-scripts --no-audit --no-fund
+      - name: Test Desktop panel
+        env:
+          HERMES_DESKTOP_DIR: ${{ github.workspace }}/tests/panel
+        run: node --test tests/test_panel.mjs
+
+  windows:
+    name: Windows plugin and integration tests
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      HERMES_DISABLE_LAZY_INSTALLS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out the reference Hermes host
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: NousResearch/hermes-agent
+          ref: 4f19896848cf7d09d934ec99c12f1c2e6c7de6ec # v1.1.1
+          path: _host
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          # The Windows venv launcher must preserve the approved interpreter as argv[0].
+          version: '0.13.5'
+          enable-cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install Hermes from its lockfile
+        run: uv sync --project _host --frozen --no-dev --managed-python --python 3.14.9
+      - name: Use the test interpreter and disposable directories
+        run: |
+          "$env:GITHUB_WORKSPACE\_host\.venv\Scripts" >> $env:GITHUB_PATH
+          "HERMES_HOME=$env:RUNNER_TEMP\switchyard-home" >> $env:GITHUB_ENV
+          "QUEUE_LAB_SCRATCH=$env:RUNNER_TEMP\queue-lab" >> $env:GITHUB_ENV
+      - name: Validate SDK declarations and manifest
+        run: python -m hermes_cli.main plugins validate switchyard --require-sdk
+      - name: Check plugin discovery and registration
+        run: python -m hermes_cli.main plugins doctor switchyard --ci
+      - name: Test Windows runner and isolated Hermes dispatch
+        run: python -B -X utf8 -m unittest discover -s tests -v
+
+      # The lab is not part of the installed plugin. Run it only on trees that include it.
+      - name: Test queue scheduling, supervision and recovery
+        if: hashFiles('queue_lab/**') != ''
+        run: python -B -X utf8 -m unittest -v queue_lab.test_queue queue_lab.test_shared queue_lab.test_recovery queue_lab.test_submissions queue_lab.test_supervision
+      - name: Prime npm for the lab's offline Vitest install
+        if: hashFiles('queue_lab/**') != ''
+        run: |
+          $cacheProject = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\vitest-deps"
+          npm install --prefix $cacheProject.FullName --ignore-scripts --no-save --no-package-lock --no-audit --no-fund vitest@4.1.12 vite@8.4.3 rolldown@1.4.0
+      - name: Test disposable Python, npm and Vitest recipes
+        if: hashFiles('queue_lab/**') != ''
+        run: python -B -X utf8 -m unittest -v queue_lab.recipe_checks
