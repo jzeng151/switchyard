@@ -22,6 +22,9 @@ class Hermes(unittest.TestCase):
     def test_readiness_in_isolated_home(self):
         self.run_isolated("readiness")
 
+    def test_observer_in_isolated_home(self):
+        self.run_isolated("observe")
+
     def run_isolated(self, scenario):
         scratch = Path(os.environ["HERMES_HOME"]) / "cache/scratch"
         scratch.mkdir(parents=True, exist_ok=True)
@@ -55,6 +58,7 @@ class Hermes(unittest.TestCase):
                 folder.mkdir()
                 env[k] = str(folder)
             env.update(
+                HERMES_DISABLE_LAZY_INSTALLS="1",
                 PYTHONUTF8="1",
                 PYTHONDONTWRITEBYTECODE="1",
                 HERMES_INTERACTIVE="1",
@@ -612,6 +616,57 @@ def exercise_readiness(root, call, session, prompts, configure):
     assert [row["job_id"] for row in panel(session, "list")["jobs"]] == [job]
 
 
+def exercise_observer(root, call, session, prompts, configure):
+    queue = Path(os.environ["LOCALAPPDATA"]) / "heavy-queue"
+    assert queue.parent == Path.cwd() / "LOCALAPPDATA" and not os.getenv(
+        "HEAVY_QUEUE_DIR"
+    )
+    assert not queue.exists()
+    missing = call("overview")
+    assert missing["health"] == "unknown" and missing["busy"] is None, missing
+    assert not queue.exists()
+    queue.mkdir()
+    configure(
+        "plugins.entries.switchyard.settings.projects",
+        json.dumps([dict(name="app", path=root.as_posix(), recipes=["unittest"])]),
+    )
+    record = dict(
+        what="PRIVATE-command",
+        lane="PRIVATE-lane",
+        repo=(root / ".git").as_posix().lower(),
+        running=0,
+        since=time.time(),
+        exclusive=False,
+        timeout=1200,
+    )
+    path = queue / f"{time.time_ns():020}-{os.getpid()}.json"
+    with path.open("x+b", buffering=0) as ticket:
+        ticket.write(json.dumps(record).encode())
+        before = path.read_bytes()
+        info = call("overview")
+        assert info["health"] == "ok" and info["waiting"] == 1, info
+        listing = call("workloads", project="app", state="waiting", limit=1)
+        causes = call("blockers")
+        capacity = call("capacity")
+        waited = call("wait", token=info["token"], timeout_seconds=0.1)
+        (row,) = listing["rows"]
+        assert row["project"] == "app" and causes["rows"][0]["id"] == row["id"]
+        assert capacity["slot_ceiling"] == 4 and waited["outcome"] == "timeout", waited
+        results = str((info, listing, causes, capacity, waited))
+        for text in (session, "PRIVATE", root.name, path.name):
+            assert text not in results
+        assert call("cancel", job_id=row["id"]).get("error")
+        configure("terminal.backend", "ssh")
+        for tool in ("overview", "workloads", "blockers", "capacity", "wait"):
+            args = (
+                dict(token=info["token"], timeout_seconds=0) if tool == "wait" else {}
+            )
+            assert "error" in call(tool, **args)
+        assert list(queue.iterdir()) == [path] and path.read_bytes() == before
+    assert not prompts and not panel(session, "list")["jobs"]
+    assert not (root / "launched").exists()
+
+
 def exercise():
     # Never run test-only configuration or approval callbacks in a live profile.
     tmp = Path.cwd()
@@ -685,6 +740,10 @@ def exercise():
                 raise AssertionError(str(a)[:500])
             time.sleep(0.08)
 
+    if sys.argv[1:] == ["observe"]:
+        exercise_observer(root, call, session, prompts, set_config_value)
+        print("integration OK")
+        return
     if sys.argv[1:] == ["readiness"]:
         exercise_readiness(root, call, session, prompts, set_config_value)
         print("integration OK")
@@ -909,5 +968,6 @@ if __name__ == "__main__" and sys.argv[1:] in (
     ["fixture"],
     ["registry"],
     ["readiness"],
+    ["observe"],
 ):
     exercise()

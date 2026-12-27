@@ -1,0 +1,163 @@
+"""Read the Windows helper's tickets without its mutex or its cleanup code."""
+
+import ctypes as c
+import msvcrt
+import os
+import stat
+import threading
+import time
+from ctypes import wintypes as w
+
+from .native import api, close, wait
+
+_open = api(
+    "CreateFileW",
+    w.HANDLE,
+    w.LPCWSTR,
+    w.DWORD,
+    w.DWORD,
+    w.LPVOID,
+    w.DWORD,
+    w.DWORD,
+    w.HANDLE,
+)
+_final_path = api(
+    "GetFinalPathNameByHandleW", w.DWORD, w.HANDLE, w.LPWSTR, w.DWORD, w.DWORD
+)
+_drive_type = api("GetDriveTypeW", w.UINT, w.LPCWSTR)
+_process = api("OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
+_times = api("GetProcessTimes", w.BOOL, w.HANDLE, *[c.POINTER(c.c_uint64)] * 4)
+
+
+class _Memory(c.Structure):
+    _fields_ = [("length", w.DWORD), ("load", w.DWORD)] + [
+        (name, c.c_uint64)
+        for name in (
+            "ram",
+            "ram_free",
+            "commit",
+            "commit_free",
+            "virtual",
+            "virtual_free",
+            "extended",
+        )
+    ]
+
+
+_memory = api("GlobalMemoryStatusEx", w.BOOL, c.POINTER(_Memory))
+_system = api("GetSystemTimes", w.BOOL, *[c.POINTER(c.c_uint64)] * 3)
+_cpu_lock = threading.Lock()
+_previous = None
+
+
+def _cpu():
+    global _previous
+    with _cpu_lock:
+        idle, kernel, user = (c.c_uint64() for _ in range(3))
+        if not _system(idle, kernel, user):
+            return None
+        now, total = time.monotonic(), kernel.value + user.value  # includes idle
+        prior = _previous
+        if prior and now - prior[0] < 0.1:
+            return None
+        _previous = now, idle.value, total
+        if not prior or now - prior[0] > 30 or total <= prior[2]:
+            return None
+        used = 100 * (1 - (idle.value - prior[1]) / (total - prior[2]))
+        return round(used, 1) if 0 <= used <= 100 else None
+
+
+def resources():
+    mem = _Memory(length=c.sizeof(_Memory))
+    valid = _memory(mem)
+    return {
+        "available_ram_bytes": mem.ram_free if valid else None,
+        "available_commit_bytes": mem.commit_free if valid else None,
+        "cpu_percent": _cpu(),
+    }
+
+
+def directory(path):
+    if (
+        not path.is_absolute()
+        or len(path.drive) != 2
+        or path == path.parent
+        or ".." in path.parts
+        or os.path.isreserved(path)
+        or _drive_type(path.anchor) != 3  # DRIVE_FIXED
+    ):
+        raise ValueError
+    for part in (*reversed(path.parents), path):
+        info = part.lstat()
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError
+    return info.st_dev, info.st_ino
+
+
+def regular(info):
+    return (
+        stat.S_ISREG(info.st_mode)
+        and info.st_nlink == 1
+        and not info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def read(path):
+    # GENERIC_READ, share READ | WRITE | DELETE, OPEN_EXISTING, OPEN_REPARSE_POINT.
+    # Ordinary Python open prevents the helper from deleting a finished ticket.
+    handle = _open(str(path), 0x80000000, 7, None, 3, 0x00200000, None)
+    if handle == w.HANDLE(-1).value:
+        raise OSError
+    try:
+        name = c.create_unicode_buffer(32768)
+        if not 0 < _final_path(handle, name, len(name), 0) < len(name):
+            raise OSError
+        if os.path.normcase(name.value) != os.path.normcase("\\\\?\\" + str(path)):
+            raise ValueError
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        close(handle)
+        raise
+    try:
+        info = os.fstat(fd)
+        if not regular(info):
+            raise ValueError
+        data = os.read(fd, 16385)
+    finally:
+        os.close(fd)
+    # A delete-pending file may only disappear when our shared handle closes.
+    after = path.lstat()
+    if (
+        not regular(after)
+        or not os.path.samestat(info, after)
+        or info.st_size != len(data)
+        or after.st_size != len(data)
+        or len(data) > 16384
+    ):
+        raise ValueError
+    return data
+
+
+def live(pid, created_ns, since):
+    # SYNCHRONIZE | QUERY_LIMITED_INFORMATION. A recycled PID isn't the owner.
+    if not 0 < pid <= 0xFFFFFFFF:
+        return False
+    handle = _process(0x101000, False, pid)
+    if not handle:
+        return False
+    try:
+        start, end, kernel, user = (c.c_uint64() for _ in range(4))
+        if not _times(handle, start, end, kernel, user):
+            return False
+        start_ns = (start.value - 116444736000000000) * 100
+        # Allow small wall-clock skew, not an age limit on long-lived helpers.
+        return (
+            start_ns <= created_ns
+            and start_ns / 1_000_000_000 <= since + 120
+            and wait(handle, 0) == 258  # WAIT_TIMEOUT
+        )
+    finally:
+        close(handle)

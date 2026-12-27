@@ -1,4 +1,4 @@
-# Switchyard · Windows runner 0.4.1
+# Switchyard · Windows runner 0.5.0
 
 Run checks in **trusted local worktrees** from one Windows Hermes profile. Each run needs your approval. This development build is not a queue. Run the isolated test below before considering a pilot. It does not install anything into your profile. Do not point it at untrusted code: all recipes execute project code under your Windows account. Job Objects manage lifetime, not security isolation.
 
@@ -22,6 +22,22 @@ For only the end-to-end Hermes exercise: `python -B -X utf8 -m unittest tests.te
 - **Windows plugin and integration tests** uses the pinned Hermes 1.1.1 source and its lockfile with Python 3.14.9 and Node 24. It runs SDK validation, plugin doctor and the tests under `tests/` with a disposable `HERMES_HOME`. When `queue_lab/` is present, it also tests scheduling and recovery, primes the npm cache for the lab’s offline install, and runs the real recipes on generated projects. Keep the Vitest, Vite and Rolldown versions in the workflow aligned with the lab.
 
 These checks do not test live Desktop approval cards or notification delivery. Use the manual pilot below for those.
+
+## Is the shared Windows queue busy?
+
+Ask “What’s running, and why might my check be waiting?” These read-only tools observe the **separate `heavy.sh` queue**, not all processes or Switchyard’s own runs. They don’t start the helper, reserve a slot, request approval or change how `switchyard_run` works.
+
+1. `switchyard_overview()` returns `health`, sample time, `busy`, `free`, `waiting` and a `token`. **Free means unoccupied, not permission to run.** Four is this helper’s ceiling, not a promise of four simultaneous jobs.
+2. `switchyard_workloads(state="waiting", project="web", limit=10)` shows elapsed seconds and opaque IDs. Omit either filter or both; state is `running` or `waiting`. `switchyard_blockers(project="web")` focuses on waiters. Both default to 20 rows (1–50); `limited` means more matched. Counts always cover the whole queue.
+3. `inferred_blocker` is a best guess, not a scheduler decision, position or ETA. A busy repository can hold up a writer while unrelated work passes it. An older eligible or conflicting waiter, exclusive work, the slot ceiling or a new job settling can also explain a wait. Settling uses the observer’s `HEAVY_SETTLE_S` (default 8 seconds). The helper’s own resource samples and per-job settings aren’t in its tickets.
+4. `switchyard_capacity()` reports Windows available RAM and commit headroom in bytes. CPU is an average between capacity calls 0.1–30 seconds apart, otherwise `null`. It never sleeps to collect a sample.
+5. `switchyard_wait(token=…, timeout_seconds=5)` returns an overview with `outcome` of `changed` or `timeout` (0–30 seconds). Zero makes one full scan without sleeping. Positive waits check the deadline and interruption between tickets and after each scan. A read already in progress can overrun the budget, but late results are discarded. A timeout keeps your token and the last matching overview from this wait, or `unknown` with `null` counts if no scan finished in time. Allow for per-ticket read time plus up to 400 ms between scans. Brief changes can be missed; elapsed time and resource fluctuations don’t trigger a change. IDs and tokens reset on plugin reload and cannot control jobs.
+
+Only active local Windows sessions can observe. Occupancy is shared across chats, not commands, paths or logs. A registry alias appears only when its configured directory plus `/.git` matches the recorded common Git directory; otherwise `project` is `null`. Alias matching ignores case and slash direction, but conflict checks compare recorded repository strings exactly, like the helper. An alias identifies a repository, not a particular worktree or owner.
+
+The source is `%LOCALAPPDATA%\heavy-queue` or an operator-set `HEAVY_QUEUE_DIR` on a direct local fixed drive. Use a trusted directory. The observer checks ticket names, owner process lifetime and start time, not the owner’s identity. It allows up to 120 seconds of clock skew before process start for `since`, without capping queue or run time. Reads are bounded (128 directory entries, 16 KiB per ticket) and not atomic. Missing, inaccessible or oversized directories give `unknown`; stale, unreadable or malformed tickets give `partial`. In either case counts are `null`, **not idle**, and waiters’ blockers are `unknown`. Retry later; the observer never cleans up tickets.
+
+**Try a fake queue** from this checkout in a Windows Hermes Python environment with a disposable `HERMES_HOME`: `python -B -X utf8 -m unittest -v tests.test_hermes.Hermes.test_observer_in_isolated_home`. It creates a private `LOCALAPPDATA`, holds a synthetic ticket open, calls all five tools through Hermes and checks no approval or launch occurred. No helper installation or live queue needed.
 
 ## What it does
 
