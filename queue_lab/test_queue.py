@@ -73,6 +73,15 @@ class QueueTests(unittest.TestCase):
                 saved = q.wait(done)
                 active = q.submit("one", "alpha", "tree")
                 child = self.live_child(active)
+                # Waiting after context exit can hide cleanup racing a live child.
+                at_cleanup = []
+                cleanup = q._temp.cleanup
+
+                def observe_cleanup():
+                    at_cleanup.append(_winapi.WaitForSingleObject(child, 0))
+                    cleanup()
+
+                q._temp.cleanup = observe_cleanup
                 blocker = q.submit("two", "beta", "hold")
                 blocker.ready()
                 bad = q.submit("two", "beta", "pass")
@@ -98,7 +107,8 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(
             _winapi.WaitForSingleObject(child, 2000), _winapi.WAIT_OBJECT_0
         )
-        self.assertFalse(active.workspace.parent.exists())
+        self.assertFalse(active.workspace.parent.exists(), str(stopped.exception))
+        self.assertEqual(at_cleanup, [_winapi.WAIT_OBJECT_0])
         self.assertEqual(q.status(done), "succeeded")
         with self.subTest("completed"):
             self.assertEqual(q.wait(done, 0), saved)
