@@ -14,6 +14,15 @@ For the pane tests, run `node --test tests/test_panel.mjs` with Node 24 and a He
 
 For only the end-to-end Hermes exercise: `python -B -X utf8 -m unittest tests.test_hermes -v`. It creates its own temporary profile, loads the plugin through the installed manager, and uses a scripted CLI approval callback for a throwaway project. It does not contact a model. The Hermes Stop and close events are sent through the plugin dispatcher. This is not a click test of Desktop or proof a notice reached a user. Launch `unittest` as shown; the inner fixture is not a standalone command. Do not use Switchyard to run this project's own integration tests recursively.
 
+## Continuous integration
+
+[Switchyard CI](https://github.com/jzeng151/switchyard/actions/workflows/ci.yml) runs on pull requests, pushes to `main` and manual dispatch. A newer push to a PR cancels the older run. The workflow has read-only repository access and does not deploy or require model credentials.
+
+- **Lint and Desktop panel** runs Ruff and the Node 24 component tests on Linux. To use the same dependencies locally instead of a Desktop checkout, run `npm ci --prefix tests/panel --ignore-scripts` and set `HERMES_DESKTOP_DIR` to the absolute `tests/panel` directory before running `node --test tests/test_panel.mjs`.
+- **Windows plugin and integration tests** uses the pinned Hermes 1.1.1 source and its lockfile with Python 3.14.9 and Node 24. It runs SDK validation, plugin doctor and the tests under `tests/` with a disposable `HERMES_HOME`. When `queue_lab/` is present, it also tests scheduling and recovery, primes the npm cache for the lab’s offline install, and runs the real recipes on generated projects. Keep the Vitest, Vite and Rolldown versions in the workflow aligned with the lab.
+
+These checks do not test live Desktop approval cards or notification delivery. Use the manual pilot below for those.
+
 ## What it does
 
 `switchyard_run` has no command parameter. It accepts only the projects and recipes you configure. It requests a fresh decision identifying the full interpreter, flags, worktree and limit. The default recipe is `python -I -B -X utf8 -m unittest discover -s tests`. Use an ordinary project whose tests can run with this isolated interpreter; it does not activate project virtual environments or install dependencies. Non-local backends and missing terminal grants are refused. The plugin expects an interactive approval-capable surface with an actual approval event. If the host silently skips approvals it will not authorize test execution. Choose **once** when prompted; any remembered approval is specific to that single submission.
