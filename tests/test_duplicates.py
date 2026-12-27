@@ -254,6 +254,9 @@ class Duplicates(unittest.TestCase):
     def test_recent_results_include_older_submission_finishing_last(self):
         from switchyard import panel
 
+        # One anchor for every explicit mtime: the relative order is then fixed
+        # even if a slow write delays a later iteration past an earlier offset.
+        anchor = time.time()
         for i in range(23):
             job = self.jobs / f"{i:032x}"
             job.mkdir(parents=True)
@@ -262,7 +265,7 @@ class Duplicates(unittest.TestCase):
             runner.publish(
                 job / "result.json", {"state": None if i == 21 else "succeeded"}
             )
-            modified = time.time() - (-1 if i == 21 else i)
+            modified = anchor - (-1 if i == 21 else i)
             os.utime(job / "result.json", (modified, modified))
         page = panel.page(self.jobs, "here")
         self.assertTrue(page["limited"])

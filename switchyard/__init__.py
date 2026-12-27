@@ -4,6 +4,7 @@ import json
 import shlex
 import sys
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -227,18 +228,30 @@ def _observe(call, operation="overview", **options):
         require_local(call.services)
     except Exception:
         return {"error": "Switchyard requires a local Windows terminal"}
-    from . import observer
+    from . import history, observer
 
+    if operation == "history":
+        return history.query(call.services, **options)
+
+    # A wait can return a sample taken before a mid-call opt-in. record() rechecks.
+    opted_in = history.recording_enabled(call.services)
+    started = time.perf_counter()
     if operation == "wait":
-        return observer.wait(call, **options)
-    view = observer.snapshot(call.services)
-    if operation == "dashboard":
-        # capacity() includes this same scan's overview. Rows are already public
-        # and bounded by the scan, not the smaller agent tool page size.
-        return {**view.capacity(), "rows": view.rows}
-    if operation == "capacity":
-        return view.capacity()
-    return view.page(**options) if operation == "page" else view.overview
+        result, rows = observer.wait(call, **options)
+    else:
+        view = observer.snapshot(call.services)
+        rows = view.rows
+        if operation == "dashboard":
+            result = {**view.capacity(), "rows": rows}
+        elif operation == "capacity":
+            result = view.capacity()
+        elif operation in ("workloads", "blockers"):
+            result = view.page(**options)
+        else:
+            result = view.overview
+    if opted_in and "error" not in result:
+        history.record(call, operation, result, rows, time.perf_counter() - started)
+    return result
 
 
 @plugin.tool
@@ -255,13 +268,13 @@ def switchyard_workloads(
     limit: int = 20,
 ):
     """List heavy-queue rows. Filter by running/waiting or configured alias; limit 1–50. IDs cannot control jobs."""
-    return _observe(call, "page", state=state, project=project, limit=limit)
+    return _observe(call, "workloads", state=state, project=project, limit=limit)
 
 
 @plugin.tool
 def switchyard_blockers(call: ToolCall, project: str | None = None, limit: int = 20):
     """Infer why heavy-queue tickets may be waiting. Not scheduler decisions or ETAs. Optional alias and limit 1–50."""
-    return _observe(call, "page", state="waiting", project=project, limit=limit)
+    return _observe(call, "blockers", state="waiting", project=project, limit=limit)
 
 
 @plugin.tool
@@ -274,6 +287,12 @@ def switchyard_capacity(call: ToolCall):
 def switchyard_wait(call: ToolCall, token: str, timeout_seconds: float = 5):
     """Wait for the switchyard_overview token to change (0–30 seconds). Zero scans once. In-flight reads may overrun; late changes are ignored. No reservation."""
     return _observe(call, "wait", token=token, timeout_seconds=timeout_seconds)
+
+
+@plugin.tool
+def switchyard_history(call: ToolCall, hours: int = 24):
+    """Read opt-in local Windows queue observations and usage over 1–720 hours. Samples only, not continuous monitoring or job completions."""
+    return _observe(call, "history", hours=hours)
 
 
 @plugin.tool

@@ -616,6 +616,23 @@ def exercise_readiness(root, call, session, prompts, configure):
     assert [row["job_id"] for row in panel(session, "list")["jobs"]] == [job]
 
 
+OVERVIEW_FIELDS = {
+    "health",
+    "token",
+    "sampled_at_unix_s",
+    "slot_ceiling",
+    "busy",
+    "free",
+    "waiting",
+    "advisory",
+}
+CAPACITY_FIELDS = OVERVIEW_FIELDS | {
+    "cpu_percent",
+    "available_ram_bytes",
+    "available_commit_bytes",
+}
+
+
 def exercise_queue_panel(queue, record, row, session, configure):
     from unittest.mock import patch
 
@@ -651,6 +668,7 @@ def exercise_queue_panel(queue, record, row, session, configure):
         assert data["sampled_at_unix_s"] >= record["since"]
         resources = {"cpu_percent", "available_ram_bytes", "available_commit_bytes"}
         assert resources <= set(data)
+        assert set(data) == CAPACITY_FIELDS | {"rows"}
         rows = {item["id"]: item for item in data["rows"]}
         assert len(rows) == len(data["rows"]) == 128
         assert rows[row["id"]]["inferred_blocker"] == "repo_conflict"
@@ -685,6 +703,9 @@ def exercise_queue_panel(queue, record, row, session, configure):
 
 def exercise_observer(root, call, session, prompts, configure):
     queue = Path(os.environ["LOCALAPPDATA"]) / "heavy-queue"
+    setting = "plugins.entries.switchyard.settings.history_enabled"
+    data = Path(os.environ["HERMES_HOME"]) / "plugin-data/switchyard"
+    assert call("history") == {"status": "disabled"}
     assert queue.parent == Path.cwd() / "LOCALAPPDATA" and not os.getenv(
         "HEAVY_QUEUE_DIR"
     )
@@ -697,6 +718,12 @@ def exercise_observer(root, call, session, prompts, configure):
     queue.mkdir()
     empty = panel(session, "workloads")
     assert empty["health"] == "ok" and empty["waiting"] == 0 and not empty["rows"]
+    assert not (data / "history.sqlite3").exists()
+    configure(setting, "true")
+    for args in ({"hours": 0}, {"hours": 721}, {"hours": True}, {"path": "PRIVATE"}):
+        assert "error" in call("history", **args), args
+    first = call("history")
+    assert first["status"] == "empty" and first["hours"] == 24, first
     configure(
         "plugins.entries.switchyard.settings.projects",
         json.dumps([dict(name="app", path=root.as_posix(), recipes=["unittest"])]),
@@ -720,6 +747,10 @@ def exercise_observer(root, call, session, prompts, configure):
         causes = call("blockers")
         capacity = call("capacity")
         waited = call("wait", token=info["token"], timeout_seconds=0.1)
+        assert set(info) == OVERVIEW_FIELDS
+        assert set(listing) == set(causes) == OVERVIEW_FIELDS | {"rows", "limited"}
+        assert set(capacity) == CAPACITY_FIELDS
+        assert set(waited) == OVERVIEW_FIELDS | {"outcome"}
         (row,) = listing["rows"]
         assert row["project"] == "app" and causes["rows"][0]["id"] == row["id"]
         assert capacity["slot_ceiling"] == 4 and waited["outcome"] == "timeout", waited
@@ -728,13 +759,44 @@ def exercise_observer(root, call, session, prompts, configure):
             assert text not in results
         assert call("cancel", job_id=row["id"]).get("error")
         exercise_queue_panel(queue, record, row, session, configure)
+        assert "error" in call("workloads", limit=0)
+        assert "error" in call("blockers", project="../PRIVATE")
+        assert "error" in call("wait", token="PRIVATE")
+        history = call("history", hours=720)
+        assert history["status"] == "ok", history
+        totals = history["totals"]
+        assert totals["reads"] == 8 and totals["partial"] == 1, totals
+        assert totals["max_waiting"] == 127 and totals["max_busy"] == 1
+        assert totals["ram_samples"] == 4 and totals["commit_samples"] == 4
+        operations = history["operations"]
+        assert {key: value["reads"] for key, value in operations.items()} == {
+            "overview": 1,
+            "workloads": 1,
+            "blockers": 1,
+            "capacity": 1,
+            "wait": 1,
+            "dashboard": 3,
+        }
+        assert operations["wait"]["mean_latency_ms"] >= 90
+        disk = (data / "history.sqlite3").read_bytes()
+        private = (session, "PRIVATE", info["token"], row["id"], root.name, path.name)
+        for value in private:
+            assert value not in str(history) and value.encode() not in disk
+        assert not (data / "jobs").exists()
         configure("terminal.backend", "ssh")
         assert "error" in panel(session, "workloads")
-        for tool in ("overview", "workloads", "blockers", "capacity", "wait"):
+        tools = ("overview", "workloads", "blockers", "capacity", "wait", "history")
+        for tool in tools:
             args = (
                 dict(token=info["token"], timeout_seconds=0) if tool == "wait" else {}
             )
             assert "error" in call(tool, **args)
+        configure("terminal.backend", "local")
+        assert call("history")["totals"] == totals
+        configure(setting, "false")
+        assert call("overview")["waiting"] == 1
+        assert call("history") == {"status": "disabled"}
+        assert (data / "history.sqlite3").read_bytes() == disk
         assert list(queue.iterdir()) == [path] and path.read_bytes() == before
     assert not prompts and not panel(session, "list")["jobs"]
     assert not (root / "launched").exists()
@@ -780,6 +842,20 @@ def exercise():
     sy = [n for n in registry.get_all_tool_names() if n.startswith("switchyard_")]
     print("registered", sy, flush=True)
     assert "switchyard_run" in sy, [x.error for x in mgr.failed_loads()]
+    assert sorted(sy) == [
+        "switchyard_blockers",
+        "switchyard_cancel",
+        "switchyard_capacity",
+        "switchyard_check",
+        "switchyard_history",
+        "switchyard_logs",
+        "switchyard_overview",
+        "switchyard_projects",
+        "switchyard_run",
+        "switchyard_status",
+        "switchyard_wait",
+        "switchyard_workloads",
+    ], sy
     session = "switchyard-local-check"
 
     def call(op, **args):
