@@ -1,12 +1,16 @@
 name: switchyard
-version: 0.5.0+desktop.1
-description: Observe shared Windows queue occupancy, check project readiness, run approved checks and inspect this chat’s jobs and logs in Desktop.
+version: 0.5.1
+description: Observe the shared Windows queue with optional anonymous history, check project readiness, run approved checks and inspect this chat’s jobs and logs in Desktop.
 author: Switchyard contributors
 kind: standalone
 requires_hermes: ">=1.1.0"
-provides_tools: [switchyard_blockers, switchyard_cancel, switchyard_capacity, switchyard_check, switchyard_logs, switchyard_overview, switchyard_projects, switchyard_run, switchyard_status, switchyard_wait, switchyard_workloads]
+provides_tools: [switchyard_blockers, switchyard_cancel, switchyard_capacity, switchyard_check, switchyard_history, switchyard_logs, switchyard_overview, switchyard_projects, switchyard_run, switchyard_status, switchyard_wait, switchyard_workloads]
 provides_hooks: [agent_loop_stopped, on_session_end, on_session_finalize, post_approval_response, pre_tool_call]
 config_schema:
+  history_enabled:
+    type: bool
+    default: false
+    description: Store anonymous queue observation and usage aggregates locally for up to 30 days. No job details or labels.
   projects:
     type: list
     description: Trusted entries with name, path and recipes. Omit for single-project mode. An empty list disables runs.

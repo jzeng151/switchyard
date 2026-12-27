@@ -278,10 +278,11 @@ def _overview(health, token, now, tickets):
 
 
 def wait(call, token, timeout_seconds):
+    """Return the public reply and only its accepted scan's rows for metrics."""
     if not isinstance(token, str) or not re.fullmatch(r"q-[a-f0-9]{24}", token):
-        return {"error": "Supply the token from switchyard_overview."}
+        return {"error": "Supply the token from switchyard_overview."}, []
     if type(timeout_seconds) not in (int, float) or not 0 <= timeout_seconds <= 30:
-        return {"error": "Use a timeout from 0 to 30 seconds."}
+        return {"error": "Use a timeout from 0 to 30 seconds."}, []
     deadline = time.monotonic() + timeout_seconds
 
     def stopped():
@@ -296,14 +297,14 @@ def wait(call, token, timeout_seconds):
             break
         current = view.overview
         if token != current["token"]:
-            return {**current, "outcome": "changed"}
-        last = current
+            return {**current, "outcome": "changed"}, view.rows
+        last = view
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         time.sleep(min(remaining, 0.4))
     if call.interrupted:
-        return {"error": "Wait interrupted"}
+        return {"error": "Wait interrupted"}, []
     if last is None:
-        last = _overview("unknown", token, time.time(), [])
-    return {**last, "outcome": "timeout"}
+        last = Snapshot(_overview("unknown", token, time.time(), []), [])
+    return {**last.overview, "outcome": "timeout"}, last.rows
