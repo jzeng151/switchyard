@@ -1,4 +1,4 @@
-# Switchyard · Windows runner 0.5.0
+# Switchyard · Windows runner 0.5.0+desktop.1
 
 Run checks in **trusted local worktrees** from one Windows Hermes profile. Each run needs your approval. This development build is not a queue. Run the isolated test below before considering a pilot. It does not install anything into your profile. Do not point it at untrusted code: all recipes execute project code under your Windows account. Job Objects manage lifetime, not security isolation.
 
@@ -30,14 +30,16 @@ Ask “What’s running, and why might my check be waiting?” These read-only t
 1. `switchyard_overview()` returns `health`, sample time, `busy`, `free`, `waiting` and a `token`. **Free means unoccupied, not permission to run.** Four is this helper’s ceiling, not a promise of four simultaneous jobs.
 2. `switchyard_workloads(state="waiting", project="web", limit=10)` shows elapsed seconds and opaque IDs. Omit either filter or both; state is `running` or `waiting`. `switchyard_blockers(project="web")` focuses on waiters. Both default to 20 rows (1–50); `limited` means more matched. Counts always cover the whole queue.
 3. `inferred_blocker` is a best guess, not a scheduler decision, position or ETA. A busy repository can hold up a writer while unrelated work passes it. An older eligible or conflicting waiter, exclusive work, the slot ceiling or a new job settling can also explain a wait. Settling uses the observer’s `HEAVY_SETTLE_S` (default 8 seconds). The helper’s own resource samples and per-job settings aren’t in its tickets.
-4. `switchyard_capacity()` reports Windows available RAM and commit headroom in bytes. CPU is an average between capacity calls 0.1–30 seconds apart, otherwise `null`. It never sleeps to collect a sample.
+4. `switchyard_capacity()` reports Windows available RAM and commit headroom in bytes. Capacity calls and **Shared queue** refreshes in the same plugin process share a CPU sampler. CPU is the average since the last sample if it was 0.1–30 seconds ago. The first read or a read outside that window returns `null` (**Unknown** in the pane). Reading less than 0.1 seconds after a sample leaves that baseline in place. The sampler never sleeps.
 5. `switchyard_wait(token=…, timeout_seconds=5)` returns an overview with `outcome` of `changed` or `timeout` (0–30 seconds). Zero makes one full scan without sleeping. Positive waits check the deadline and interruption between tickets and after each scan. A read already in progress can overrun the budget, but late results are discarded. A timeout keeps your token and the last matching overview from this wait, or `unknown` with `null` counts if no scan finished in time. Allow for per-ticket read time plus up to 400 ms between scans. Brief changes can be missed; elapsed time and resource fluctuations don’t trigger a change. IDs and tokens reset on plugin reload and cannot control jobs.
 
 Only active local Windows sessions can observe. Occupancy is shared across chats, not commands, paths or logs. A registry alias appears only when its configured directory plus `/.git` matches the recorded common Git directory; otherwise `project` is `null`. Alias matching ignores case and slash direction, but conflict checks compare recorded repository strings exactly, like the helper. An alias identifies a repository, not a particular worktree or owner.
 
+For two nonexclusive tickets in the same repository, the observer infers separation only if both name different lanes, or if neither names a lane and both report distinct checkout roots **and** distinct Git admin directories. Missing, malformed or shared directory IDs don’t establish separation. The observer compares these private IDs without opening paths or returning the IDs.
+
 The source is `%LOCALAPPDATA%\heavy-queue` or an operator-set `HEAVY_QUEUE_DIR` on a direct local fixed drive. Use a trusted directory. The observer checks ticket names, owner process lifetime and start time, not the owner’s identity. It allows up to 120 seconds of clock skew before process start for `since`, without capping queue or run time. Reads are bounded (128 directory entries, 16 KiB per ticket) and not atomic. Missing, inaccessible or oversized directories give `unknown`; stale, unreadable or malformed tickets give `partial`. In either case counts are `null`, **not idle**, and waiters’ blockers are `unknown`. Retry later; the observer never cleans up tickets.
 
-**Try a fake queue** from this checkout in a Windows Hermes Python environment with a disposable `HERMES_HOME`: `python -B -X utf8 -m unittest -v tests.test_hermes.Hermes.test_observer_in_isolated_home`. It creates a private `LOCALAPPDATA`, holds a synthetic ticket open, calls all five tools through Hermes and checks no approval or launch occurred. No helper installation or live queue needed.
+**Try a fake queue** from this checkout in a Windows Hermes Python environment with a disposable `HERMES_HOME`: `python -B -X utf8 -m unittest -v tests.test_hermes.Hermes.test_observer_in_isolated_home`. It creates a private `LOCALAPPDATA`, holds a synthetic ticket open, calls all five tools through Hermes and checks the registered Desktop RPC against up to 128 tickets. No helper installation, approval, workload launch or live queue needed. For the UI cases alone, use the pane test setup above and `node --test --test-name-pattern='shared queue' tests/test_panel.mjs`.
 
 ## What it does
 
@@ -84,9 +86,21 @@ Matching compares the configured worktree and its directory identity, effective 
 
 The sample does not cover every dependency, environment variable or test input. A match is a reason to look, not evidence that the two runs would have the same result. Switchyard never skips, joins, cancels or reuses a check based on a match.
 
-## Inspect jobs in Hermes Desktop
+## Inspect jobs and the shared queue in Hermes Desktop
 
-Install the package with `desktop/plugin.js` inside `switchyard/` and enable the Python plugin in the same test profile as the chat (see the pilot below). In Desktop, turn on the **Switchyard** Desktop plugin under **Settings → Plugins → Manage plugins → Installed**. Reload Desktop plugins from the command palette if needed. Open the **Switchyard** pane on the right and focus a local chat that has run a check.
+Install the package with `desktop/plugin.js` inside `switchyard/` and enable the Python plugin in the same test profile as the chat (see the pilot below). In Desktop, turn on the **Switchyard** Desktop plugin under **Settings → Plugins → Manage plugins → Installed**. Reload Desktop plugins from the command palette if needed.
+
+From a local chat, press **Ctrl+K** and choose **Open Switchyard** to show or restore the pane. On older versions without that command, use **Show right sidebar** and select the **Switchyard** tab if one appears. Look for **This chat** and **Shared queue** at the top of the pane. You don’t need to run a check to see the shared queue.
+
+### Shared queue · read-only
+
+Select **Shared queue** for the Windows `heavy.sh` queue across chats, separate from Switchyard runs. **As of** is the observation time. The pane refreshes about every five seconds while this view is open. Use **Refresh** to check again or retry a failed read. Switching chats or profiles returns to **This chat**. Leaving the chat view dismisses any unsubmitted cancellation confirmation.
+
+- The four bars show observed slot use, not permission to start work. CPU, available RAM and remaining commit are Windows measurements, not per-job metrics or the scheduler’s own samples. CPU can be **Unknown** on the first read.
+- Scroll through **Running** and **Waiting** for elapsed time in that state, a short reference and a configured repository alias or **Anonymous**. Wait reasons are inferred, not a position or an ETA. **Partial view** shows readable tickets without totals or inferred wait reasons. **Occupancy unknown** is not an empty queue.
+- `plugin.switchyard.workloads` uses the gateway’s authorized local session and no client-selected queue or owner. One bounded scan supplies the overview and all observed rows (up to 128), plus a Windows resource sample. It never returns commands, paths, process IDs, chat text or logs. Shared references cannot open logs, transfer ownership, cancel or launch work.
+
+### This chat · default
 
 - The pane lists the chat’s active jobs first and up to 20 recent results, ordered by when the result was saved. Denied requests have no grant and are not listed. It does not inventory other chats, projects on disk, or terminal jobs launched outside Switchyard.
 - Select a run to inspect its state, resource use and separate output tails. A possible duplicate is another job, not a second viewer of this one. Check the short ID before confirming a cancellation. `stopping` is a request, not proof of cleanup.

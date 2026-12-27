@@ -2,8 +2,15 @@
 import { Button, RowButton, StatusDot, host, useQuery, useValue } from '@hermes/plugin-sdk'
 import { createElement as h, useLayoutEffect, useRef, useState } from 'react'
 
+// A standalone Portal pane has no tab strip below the window controls.
+// Keep that space outside the scroller, even when the pane is short.
+const frame = {
+  height: '100%', minHeight: 0, minWidth: 0, boxSizing: 'border-box',
+  paddingTop: 'max(12px, var(--portal-chat-bar-height, 12px))',
+}
 const pane = {
-  height: '100%', overflow: 'auto', padding: 12, overflowWrap: 'anywhere',
+  display: 'flex', flexDirection: 'column', height: '100%', minWidth: 0, boxSizing: 'border-box',
+  overflow: 'auto', padding: '0 12px 12px', overflowWrap: 'anywhere',
   color: 'var(--ui-text-primary)', fontSize: '0.8125rem', lineHeight: 1.5,
   fontVariantNumeric: 'tabular-nums',
 }
@@ -41,11 +48,32 @@ function FocusedPane() {
   if (problem) return note(problem)
   const route = { connectionId: connection, profile, mode: 'local', targetProfile: profile }
   const key = ['switchyard', route, sessionId]
-  return h(Jobs, { key: JSON.stringify(key), scope: { key, route, sessionId } })
+  return h(Views, { key: JSON.stringify(key), scope: { key, route, sessionId } })
 }
 
-async function request({ route, sessionId }, action, jobId) {
-  // Read live atoms again at dispatch, including for a confirmation already on screen.
+function Views({ scope }) {
+  const [selected, select] = useState('This chat')
+  // In short splits, let the pane scroll the selector away before the region collapses.
+  return h('div', { style: { display: 'flex', flexDirection: 'column', minHeight: '6rem', height: '100%' } },
+    h('div', { role: 'group', 'aria-label': 'Switchyard view', style: {
+      display: 'flex', padding: 3, gap: 3, marginBottom: 12, borderRadius: 8,
+      border: rule, background: 'var(--ui-bg-tertiary)',
+    } }, ['This chat', 'Shared queue'].map(label => h(Button, {
+      key: label, type: 'button', size: 'sm', variant: 'ghost', 'aria-pressed': selected === label,
+      onClick: () => select(label), style: {
+        flex: 1, minWidth: 0, whiteSpace: 'normal', height: 'auto', padding: '5px 4px',
+        color: selected === label ? 'var(--ui-text-primary)' : 'var(--ui-text-secondary)',
+        background: selected === label ? 'var(--ui-bg-quaternary)' : undefined,
+        boxShadow: selected === label ? 'inset 0 -2px var(--ui-accent)' : undefined,
+      },
+    }, label))),
+    // Unmount the other view: no hidden polling, logs or armed confirmations.
+    h('div', { key: selected, role: 'region', 'aria-label': selected, tabIndex: 0,
+      style: { overflow: 'auto', minHeight: 0, padding: 2, flex: 1 } },
+      h(selected === 'This chat' ? Jobs : SharedQueue, { scope })))
+}
+
+function assertFocused({ route, sessionId }) {
   const s = host.state
   const current = s.focusedSessionId.get()
   const profile = s.focusedSessionProfile.get()
@@ -53,6 +81,12 @@ async function request({ route, sessionId }, action, jobId) {
       focusProblem(current, s.focusedSessionOwner.get(), profile, s.connectionId.get(), s.gateway.get(), s.gatewayProfile?.get())) {
     throw new Error('Chat changed')
   }
+}
+
+async function request(scope, action, jobId) {
+  // Read live atoms again at dispatch, including for a confirmation already on screen.
+  assertFocused(scope)
+  const { route, sessionId } = scope
   const params = { session_id: sessionId }
   if (jobId) params.job_id = jobId
   const method = `plugin.switchyard.${action}`
@@ -82,6 +116,125 @@ function memory(bytes) {
   let i = 0
   while (bytes >= 1024 && i < units.length - 1) { bytes /= 1024; i++ }
   return `${+bytes.toFixed(1)} ${units[i]}`
+}
+
+// Don't treat a malformed reply (especially a missing list) as an empty queue.
+function validQueue({ health, rows, busy, waiting, slot_ceiling, sampled_at_unix_s: sample }) {
+  if (!['ok', 'partial', 'unknown'].includes(health) || slot_ceiling !== 4 ||
+      !measured(sample) || sample === 0 || !Number.isFinite(new Date(sample * 1000).getTime()) ||
+      !Array.isArray(rows) || rows.length > 128) return false
+  const ids = new Set()
+  let running = 0
+  for (const item of rows) {
+    if (typeof item?.id !== 'string' || !/^w-[a-f0-9]{20}$/.test(item.id) || ids.has(item.id) ||
+        !['running', 'waiting'].includes(item.state) ||
+        !Number.isSafeInteger(item.elapsed_seconds) || item.elapsed_seconds < 0 ||
+        !(item.project === null || (typeof item.project === 'string' && /^[a-z][a-z0-9_-]{0,47}$/.test(item.project))))
+      return false
+    ids.add(item.id)
+    if (item.state === 'running') running++
+  }
+  if (health === 'unknown') return !rows.length
+  return health === 'partial' || (busy === running && waiting === rows.length - running)
+}
+
+function SharedQueue({ scope }) {
+  const query = useQuery({
+    queryKey: [...scope.key, 'workloads'],
+    queryFn: async ({ signal }) => {
+      const data = await request(scope, 'workloads')
+      signal.throwIfAborted()
+      assertFocused(scope)
+      if (!validQueue(data)) throw new Error('Invalid queue sample')
+      return data
+    },
+    refetchInterval: 5000, retry: false, gcTime: 0, networkMode: 'always', refetchOnMount: 'always',
+  })
+  const data = query.isFetchedAfterMount && !query.isError ? query.data : null
+  return h('section', null,
+    h('header', { style: { ...row, marginBottom: 10 } },
+      h('div', null,
+        h('h2', { style: { fontSize: '1rem', fontWeight: 600, margin: 0 } }, 'Windows heavy queue'),
+        data && h('div', { style: muted }, `As of ${clock(data.sampled_at_unix_s)}`)),
+      h(Button, {
+        type: 'button', size: 'sm', variant: 'outline', 'aria-disabled': query.isFetching,
+        onClick: () => { if (!query.isFetching) query.refetch({ cancelRefetch: false }) },
+      }, 'Refresh')),
+    query.isError ? note('Queue unavailable. Check that Switchyard is enabled in this profile, then refresh.')
+      : !data ? note('Reading the shared queue…') : h(QueueSnapshot, { data }))
+}
+
+function Occupancy({ data }) {
+  if (data.health !== 'ok') return h('div', { role: 'status', style: { marginBottom: 10 } },
+    h('strong', { style: { color: 'var(--ui-text-primary)' } },
+      data.health === 'partial' ? 'Partial view · Totals unknown' : 'Occupancy unknown'),
+    h('div', { style: muted }, data.health === 'partial'
+      ? 'Only readable tickets are shown. Wait reasons are unknown.'
+      : 'The queue could not be read. Refresh to try again.'))
+  return h('div', null,
+    h('div', { style: row },
+      h('strong', { style: { fontSize: '1rem' } }, data.busy > 4
+        ? `${data.busy} running · 4-slot ceiling` : `${data.busy} of 4 slots busy`),
+      h('strong', null, `${data.waiting} waiting`)),
+    h('div', { 'aria-hidden': true, style: { display: 'flex', gap: 4, marginBlock: '8px 12px' } },
+      [0, 1, 2, 3].map(i => h('span', { key: i, style: {
+        flex: 1, height: 8, borderRadius: 3,
+        background: i < data.busy ? 'var(--ui-accent)' : 'var(--ui-stroke-secondary)',
+      } }))))
+}
+
+function QueueSnapshot({ data }) {
+  const available = n => Number.isSafeInteger(n) && n >= 0 ? memory(n) : 'Unknown'
+  const cpu = data.cpu_percent
+  const resources = [
+    ['CPU', measured(cpu) && cpu <= 100 ? `${+cpu.toFixed(1)}%` : 'Unknown'],
+    ['RAM available', available(data.available_ram_bytes)], ['Commit left', available(data.available_commit_bytes)],
+  ]
+  return h('div', null,
+    h('div', { style: { border: rule, borderRadius: 8, padding: 12 } },
+      h(Occupancy, { data }),
+      h('dl', { style: { ...row, margin: 0, alignItems: 'start' } },
+        resources.map(([label, value]) => h('div', { key: label },
+          h('dt', { style: muted }, label), h('dd', { style: { margin: 0, fontWeight: 600 } }, value))))),
+    h('p', { style: { ...muted, marginBlock: 8 } }, 'Advisory only · Separate from this chat’s Switchyard jobs.'),
+    data.health === 'ok' && !data.rows.length && note('The shared queue is empty.'),
+    h(QueueGroup, { label: 'Running', rows: data.rows.filter(r => r.state === 'running') }),
+    h(QueueGroup, { label: 'Waiting', rows: data.rows.filter(r => r.state === 'waiting'),
+      explain: data.health === 'ok' }))
+}
+
+const reasons = new Map([
+  ['slot_ceiling', 'All four slots look busy.'],
+  ['exclusive', 'A check may need the machine to itself.'],
+  ['repo_conflict', 'Another check is using the same repository.'],
+  ['older_exclusive', 'An earlier request may need exclusive use.'],
+  ['older_conflict', 'An earlier request needs the same repository.'],
+  ['older_eligible', 'An earlier request may be ready to run.'],
+  ['settling', 'A check just started. The queue may be letting load settle.'],
+  ['resource_sample_unknown', 'The scheduler’s resource reading is unknown.'],
+])
+
+function duration(n) {
+  if (n < 60) return `${n}s`
+  const mins = Math.floor(n / 60)
+  return mins < 60 ? `${mins}m ${n % 60}s` : `${Math.floor(mins / 60)}h ${mins % 60}m`
+}
+
+function QueueGroup({ label, rows, explain }) {
+  if (!rows.length) return null
+  const waiting = label === 'Waiting'
+  return h('section', { style: { marginTop: 16 } },
+    h('div', { style: { ...row, marginBottom: 4 } },
+      h('h3', { style: { fontSize: '0.875rem', fontWeight: 600, margin: 0 } }, label),
+      waiting && explain && h('span', { style: muted }, 'Reasons are inferred')),
+    h('ul', { style: { listStyle: 'none', margin: 0, padding: 0 } }, rows.map(item =>
+      h('li', { key: item.id, style: { borderTop: rule, paddingBlock: 9 } },
+        h('div', { style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: 8 } },
+          h('strong', null, item.project ?? 'Anonymous'),
+          h('span', null, duration(item.elapsed_seconds))),
+        h('code', { style: { ...muted, userSelect: 'text' } }, item.id.slice(0, 10)),
+        waiting && h('div', { style: { ...muted, marginTop: 3 } },
+          (explain && reasons.get(item.inferred_blocker)) || 'Reason unknown.')))))
 }
 
 function useSnapshot(scope, job) {
@@ -261,7 +414,8 @@ function Pane() {
   const s = host.state
   const ready = s.focusedSessionOwner && s.focusedSessionProfile && s.connectionId && s.focusedSessionId &&
     s.gateway && (host.requestProfile || (host.request && s.gatewayProfile))
-  return h('div', { style: pane }, ready ? h(FocusedPane) : note('Update Desktop to identify local chat owners.'))
+  return h('div', { style: frame },
+    h('div', { style: pane }, ready ? h(FocusedPane) : note('Update Desktop to identify local chat owners.')))
 }
 
 export default {
@@ -273,5 +427,14 @@ export default {
       data: { placement: 'right', width: '370px' },
       render: () => h(Pane),
     })
+    if (typeof host.revealPane === 'function') {
+      ctx.register({
+        id: 'open', area: 'palette',
+        data: {
+          id: 'switchyard:open', label: 'Open Switchyard', keywords: ['jobs', 'shared', 'queue'],
+          run: () => host.revealPane('switchyard:jobs'),
+        },
+      })
+    }
   },
 }
