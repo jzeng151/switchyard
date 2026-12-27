@@ -219,6 +219,58 @@ def jobs(services):
     return services.data_dir / "jobs"
 
 
+def _observe(call, operation="overview", **options):
+    if not call.session_id or call.interrupted:
+        return {"error": "No active session"}
+    try:
+        require_local(call.services)
+    except Exception:
+        return {"error": "Switchyard requires a local Windows terminal"}
+    from . import observer
+
+    if operation == "wait":
+        return observer.wait(call, **options)
+    view = observer.snapshot(call.services)
+    if operation == "capacity":
+        return view.capacity()
+    return view.page(**options) if operation == "page" else view.overview
+
+
+@plugin.tool
+def switchyard_overview(call: ToolCall):
+    """Read shared Windows heavy-queue occupancy. Free slots are not permission to run."""
+    return _observe(call)
+
+
+@plugin.tool
+def switchyard_workloads(
+    call: ToolCall,
+    state: str | None = None,
+    project: str | None = None,
+    limit: int = 20,
+):
+    """List heavy-queue rows. Filter by running/waiting or configured alias; limit 1–50. IDs cannot control jobs."""
+    return _observe(call, "page", state=state, project=project, limit=limit)
+
+
+@plugin.tool
+def switchyard_blockers(call: ToolCall, project: str | None = None, limit: int = 20):
+    """Infer why heavy-queue tickets may be waiting. Not scheduler decisions or ETAs. Optional alias and limit 1–50."""
+    return _observe(call, "page", state="waiting", project=project, limit=limit)
+
+
+@plugin.tool
+def switchyard_capacity(call: ToolCall):
+    """Read Windows memory, commit headroom and CPU if sampled. The four-slot ceiling is not guaranteed capacity."""
+    return _observe(call, "capacity")
+
+
+@plugin.tool
+def switchyard_wait(call: ToolCall, token: str, timeout_seconds: float = 5):
+    """Wait for the switchyard_overview token to change (0–30 seconds). Zero scans once. In-flight reads may overrun; late changes are ignored. No reservation."""
+    return _observe(call, "wait", token=token, timeout_seconds=timeout_seconds)
+
+
 @plugin.tool
 def switchyard_projects(call: ToolCall):
     """List configured project names and allowed recipes without opening projects or running checks."""
