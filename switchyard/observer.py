@@ -25,6 +25,8 @@ class _Ticket:
     exclusive: bool
     since: float
     running: float
+    checkout_root: str
+    checkout_admin: str
 
 
 def _unique(pairs):
@@ -32,6 +34,16 @@ def _unique(pairs):
     if len(obj) != len(pairs):
         raise ValueError
     return obj
+
+
+def _checkout_id(value):
+    # Canonical Windows stat dev:ino, never a path. The helper omits zero inodes.
+    if not isinstance(value, str):
+        return ""
+    match = re.fullmatch(r"(0|[1-9][0-9]{0,19}):([1-9][0-9]{0,38})", value)
+    if not match or int(match[1]) >= 2**64 or int(match[2]) >= 2**128:
+        return ""
+    return value
 
 
 def _ticket(path, match):
@@ -54,7 +66,16 @@ def _ticket(path, match):
         and windows.live(pid, created, since)
     ):
         raise ValueError
-    return _Ticket(path.name, repo, lane, record["exclusive"], since, running)
+    return _Ticket(
+        path.name,
+        repo,
+        lane,
+        record["exclusive"],
+        since,
+        running,
+        _checkout_id(record.get("checkout_root")),
+        _checkout_id(record.get("checkout_admin")),
+    )
 
 
 def _scan(policy, stopped):
@@ -106,9 +127,20 @@ def _aliases(settings):
         return {}
 
 
+def _distinct(left, right):
+    return bool(left and right and left != right)
+
+
 def _conflicts(a, b):
-    return a.repo == b.repo and (
-        a.exclusive or b.exclusive or not a.lane or not b.lane or a.lane == b.lane
+    if a.repo != b.repo:
+        return False
+    if a.exclusive or b.exclusive:
+        return True
+    if a.lane or b.lane:
+        return not _distinct(a.lane, b.lane)
+    return not (
+        _distinct(a.checkout_root, b.checkout_root)
+        and _distinct(a.checkout_admin, b.checkout_admin)
     )
 
 

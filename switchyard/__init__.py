@@ -220,7 +220,8 @@ def jobs(services):
 
 
 def _observe(call, operation="overview", **options):
-    if not call.session_id or call.interrupted:
+    # Desktop RpcContext has an authorized session but no model turn to interrupt.
+    if not call.session_id or getattr(call, "interrupted", False):
         return {"error": "No active session"}
     try:
         require_local(call.services)
@@ -231,6 +232,10 @@ def _observe(call, operation="overview", **options):
     if operation == "wait":
         return observer.wait(call, **options)
     view = observer.snapshot(call.services)
+    if operation == "dashboard":
+        # capacity() includes this same scan's overview. Rows are already public
+        # and bounded by the scan, not the smaller agent tool page size.
+        return {**view.capacity(), "rows": view.rows}
     if operation == "capacity":
         return view.capacity()
     return view.page(**options) if operation == "page" else view.overview
@@ -448,6 +453,11 @@ def interrupted_turn(ctx, event):
 
 # The gateway supplies the authorized session. Never accept an owner, path,
 # command or launch request from Desktop parameters.
+@plugin.rpc("workloads")
+def shared_workloads(ctx, params):
+    return _observe(ctx, "dashboard")
+
+
 @plugin.rpc("list")
 def list_jobs(ctx, params):
     return panel.page(jobs(ctx.services), ctx.session_id)

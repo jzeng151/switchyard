@@ -446,6 +446,90 @@ class Observation(unittest.TestCase):
         self.assertNotRegex(str(result), "private|SECRET|position|eta_seconds|lane")
         return [row["inferred_blocker"] for row in result["rows"]]
 
+    @patch.dict(os.environ, HEAVY_SETTLE_S="0")
+    def test_checkout_separation_requires_both_private_identities(self):
+        self.ticket(
+            lane="",
+            running=time.time() - 30,
+            checkout_root="1:10001",
+            checkout_admin="1:10002",
+        )
+        waiter = self.ticket(lane="")
+        legacy = json.loads(waiter.read_bytes())
+        isolated = dict(legacy, checkout_root="1:20001", checkout_admin="1:20002")
+
+        def check(record, expected):
+            waiter.write_text(json.dumps(record))
+            blockers = sy.switchyard_blockers(self.call)
+            dashboard = sy.shared_workloads(self.call, {})
+            for view in (blockers, dashboard):
+                self.assertEqual(view["health"], "ok")
+                self.assertNotRegex(str(view), r"checkout|1:[12]000|private|SECRET")
+                self.assertEqual(view["rows"][-1]["inferred_blocker"], expected)
+            self.assertEqual(blockers["token"], dashboard["token"])
+            return blockers["token"]
+
+        before = check(legacy, "repo_conflict")
+        after = check(isolated, "resource_sample_unknown")
+        self.assertNotEqual(before, after)
+        for record in (
+            dict(legacy, checkout_root="1:20001"),
+            dict(legacy, checkout_admin="1:20002"),
+            dict(isolated, checkout_root=""),
+            dict(isolated, checkout_admin=""),
+            dict(isolated, checkout_root="1:10001"),
+            dict(isolated, checkout_admin="1:10002"),
+            dict(isolated, lane="named"),
+        ):
+            with self.subTest(record=record):
+                self.assertEqual(check(record, "repo_conflict"), before)
+        check(dict(isolated, exclusive=True), "exclusive")
+        check(dict(isolated, repo=""), "exclusive")
+        self.assertEqual(check(isolated, "resource_sample_unknown"), after)
+
+    @patch.dict(os.environ, HEAVY_SETTLE_S="0")
+    def test_malformed_checkout_ids_do_not_prove_isolation(self):
+        active = self.ticket(lane="", checkout_root="1:10", running=time.time())
+        record = json.loads(active.read_bytes())
+        self.ticket(lane="", checkout_root="1:20", checkout_admin="1:21")
+        for invalid in (
+            None,
+            ["1:11"],
+            "C:/private-dir",
+            "1:11\n",
+            "１:11",
+            "1:0",
+            "01:21",
+            "1:021",
+            f"{2**64}:11",
+            f"1:{2**128}",
+        ):
+            with self.subTest(invalid=invalid):
+                active.write_text(json.dumps(dict(record, checkout_admin=invalid)))
+                self.assertEqual(self.reasons(), ["repo_conflict"])
+        active.write_text(json.dumps(dict(record, checkout_admin=f"1:{2**80}")))
+        self.assertEqual(self.reasons(), ["resource_sample_unknown"])
+
+    @patch.dict(os.environ, HEAVY_SETTLE_S="0")
+    def test_isolated_waiters_skip_only_ineligible_nonconflicting_work(self):
+        self.ticket(
+            lane="", checkout_root="0:1", checkout_admin="0:2", running=time.time()
+        )
+        # Shared admin blocks the first waiter. Its root holds up the second.
+        self.ticket(lane="", checkout_root="0:3", checkout_admin="0:2")
+        self.ticket(lane="", checkout_root="0:3", checkout_admin="0:4")
+        self.ticket(lane="", checkout_root="1:1", checkout_admin="1:2")
+        self.ticket(lane="", checkout_root="2:1", checkout_admin="2:2")
+        self.assertEqual(
+            self.reasons(),
+            [
+                "repo_conflict",
+                "older_conflict",
+                "resource_sample_unknown",
+                "older_eligible",
+            ],
+        )
+
     def test_order_skips_blocked_waiters_but_never_an_intervening_writer(self):
         self.ticket(lane="first", running=time.time() - 30)
         self.ticket(lane="first")

@@ -616,6 +616,73 @@ def exercise_readiness(root, call, session, prompts, configure):
     assert [row["job_id"] for row in panel(session, "list")["jobs"]] == [job]
 
 
+def exercise_queue_panel(queue, record, row, session, configure):
+    from unittest.mock import patch
+
+    # Exercise the SDK handler, including its RpcContext (not a ToolCall).
+    assert "error" in panel(None, "workloads", session_id=session, owner=session)
+    extra = []
+    try:
+        stamp = time.time_ns() - 128
+        for index in range(127):
+            path = queue / f"{stamp + index:020}-{os.getpid()}.json"
+            values = (
+                dict(record, running=time.time())
+                if index == 0
+                else dict(record, repo="PRIVATE-other")
+            )
+            with path.open("xb") as ticket:
+                ticket.write(json.dumps(values).encode())
+            extra.append(path)
+        with patch.object(os, "scandir", wraps=os.scandir) as scans:
+            data = panel(
+                session,
+                "workloads",
+                path="PRIVATE-path",
+                owner="PRIVATE-owner",
+                limit=1,
+                state="running",
+                job_id=row["id"],
+            )
+        scanned = [args[0] for args, _ in scans.call_args_list if args]
+        assert scanned.count(queue.resolve()) == 1
+        assert data["health"] == "ok" and data["slot_ceiling"] == 4
+        assert (data["busy"], data["free"], data["waiting"]) == (1, 3, 127)
+        assert data["sampled_at_unix_s"] >= record["since"]
+        resources = {"cpu_percent", "available_ram_bytes", "available_commit_bytes"}
+        assert resources <= set(data)
+        rows = {item["id"]: item for item in data["rows"]}
+        assert len(rows) == len(data["rows"]) == 128
+        assert rows[row["id"]]["inferred_blocker"] == "repo_conflict"
+        assert sum(item["project"] is None for item in rows.values()) == 126
+        for item in rows.values():
+            fields = {"id", "state", "project", "elapsed_seconds"}
+            if item["state"] == "waiting":
+                fields.add("inferred_blocker")
+            assert set(item) == fields
+        for text in (session, "PRIVATE", record["repo"], extra[0].name):
+            assert text not in str(data)
+        assert not panel(session, "list")["jobs"]
+        for action in ("logs", "cancel"):
+            assert "error" in panel(session, action, job_id=row["id"])
+        extra[-1].write_bytes(b"{")
+        partial = panel(session, "workloads")
+        assert partial["health"] == "partial" and partial["busy"] is None
+        assert len(partial["rows"]) == 127
+        assert all(
+            item["inferred_blocker"] == "unknown"
+            for item in partial["rows"]
+            if item["state"] == "waiting"
+        )
+    finally:
+        for path in extra:
+            path.unlink()
+    configure("plugins.entries.switchyard.settings.projects", "[]")
+    (anonymous,) = panel("another-session", "workloads")["rows"]
+    assert anonymous["id"] == row["id"] and anonymous["project"] is None
+    print("panel: one scan, 128 rows, partial read and anonymous retry")
+
+
 def exercise_observer(root, call, session, prompts, configure):
     queue = Path(os.environ["LOCALAPPDATA"]) / "heavy-queue"
     assert queue.parent == Path.cwd() / "LOCALAPPDATA" and not os.getenv(
@@ -624,8 +691,12 @@ def exercise_observer(root, call, session, prompts, configure):
     assert not queue.exists()
     missing = call("overview")
     assert missing["health"] == "unknown" and missing["busy"] is None, missing
+    missing = panel(session, "workloads")
+    assert missing["health"] == "unknown" and missing["waiting"] is None
     assert not queue.exists()
     queue.mkdir()
+    empty = panel(session, "workloads")
+    assert empty["health"] == "ok" and empty["waiting"] == 0 and not empty["rows"]
     configure(
         "plugins.entries.switchyard.settings.projects",
         json.dumps([dict(name="app", path=root.as_posix(), recipes=["unittest"])]),
@@ -656,7 +727,9 @@ def exercise_observer(root, call, session, prompts, configure):
         for text in (session, "PRIVATE", root.name, path.name):
             assert text not in results
         assert call("cancel", job_id=row["id"]).get("error")
+        exercise_queue_panel(queue, record, row, session, configure)
         configure("terminal.backend", "ssh")
+        assert "error" in panel(session, "workloads")
         for tool in ("overview", "workloads", "blockers", "capacity", "wait"):
             args = (
                 dict(token=info["token"], timeout_seconds=0) if tool == "wait" else {}
