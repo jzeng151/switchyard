@@ -59,11 +59,12 @@ def _ticket(path, match):
 
 def _scan(policy, stopped):
     override = os.getenv("HEAVY_QUEUE_DIR")
-    root = (
+    source = (
         Path(override) if override else Path(os.environ["LOCALAPPDATA"], "heavy-queue")
     )
-    identity = windows.directory(root)
-    if policy.check_read(root):
+    root, identity = windows.expanded_directory(source)
+    roots = (root,) if str(root) == str(source) else (source, root)
+    if any(policy.check_read(base) for base in roots):
         raise PermissionError
     tickets = []
     health = "ok"
@@ -82,12 +83,14 @@ def _scan(policy, stopped):
                 continue
             try:
                 path = root / entry.name
-                if not windows.regular(path.lstat()) or policy.check_read(path):
+                if not windows.regular(path.lstat()) or any(
+                    policy.check_read(base / entry.name) for base in roots
+                ):
                     raise PermissionError
                 tickets.append(_ticket(path, match))
             except (OSError, ValueError, RecursionError):
                 health = "partial"
-    if identity != windows.directory(root):
+    if any(identity != windows.directory(base) for base in roots):
         return "unknown", []
     return health, sorted(tickets, key=lambda t: t.name)
 

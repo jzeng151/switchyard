@@ -1,5 +1,6 @@
 """Read the Windows helper's tickets without its mutex or its cleanup code."""
 
+import _winapi
 import ctypes as c
 import msvcrt
 import os
@@ -7,6 +8,7 @@ import stat
 import threading
 import time
 from ctypes import wintypes as w
+from pathlib import Path
 
 from .native import api, close, wait
 
@@ -95,6 +97,16 @@ def directory(path):
         ):
             raise ValueError
     return info.st_dev, info.st_ino
+
+
+def expanded_directory(source):
+    # Final handle names use long components. Expand 8.3 names only after
+    # rejecting redirects, and verify both spellings name the same directory.
+    identity = directory(source)
+    root = Path(_winapi.GetLongPathName(str(source)))
+    if str(root) != str(source) and directory(root) != identity:
+        raise ValueError
+    return root, identity
 
 
 def regular(info):

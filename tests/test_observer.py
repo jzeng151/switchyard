@@ -297,6 +297,39 @@ class Observation(unittest.TestCase):
         self.call.session_id = ""
         self.assertIn("error", sy.switchyard_overview(self.call))
 
+    def test_short_parent_reads_only_policy_allowed_long_ticket(self):
+        ticket = self.ticket().resolve(strict=True)
+        root = ticket.parent
+        short = Path(_winapi.GetShortPathName(str(root.parent))) / root.name
+        if short == root:
+            # No 8.3 names on this volume. Simulate just the directory alias;
+            # enumeration, policy and the final handle path still use real files.
+            short = self.root / "PARENT~1" / root.name
+            directory = queue_windows.directory
+            self.enterContext(
+                patch.object(
+                    queue_windows,
+                    "directory",
+                    lambda path: directory(root if path == short else path),
+                )
+            )
+            self.enterContext(
+                patch.object(_winapi, "GetLongPathName", return_value=str(root))
+            )
+        self.assertNotEqual(short, root)
+        self.enterContext(patch.dict(os.environ, HEAVY_QUEUE_DIR=str(short)))
+        checks = []
+        self.services.policy.check_read = checks.append
+        view = sy.switchyard_overview(self.call)
+        self.assertEqual((view["health"], view["waiting"]), ("ok", 1))
+        self.assertIn(root, checks)
+        self.assertIn(ticket, checks)
+        for denied in (root, ticket):
+            with self.subTest(denied=denied), patch.object(os, "read") as read:
+                self.services.policy.check_read = lambda path: path == denied
+                self.assertIsNone(sy.switchyard_overview(self.call)["waiting"])
+                read.assert_not_called()
+
     def test_redirects_hardlinks_and_policy_denials_are_not_idle(self):
         outside = self.root / "private-outside"
         outside.mkdir()
