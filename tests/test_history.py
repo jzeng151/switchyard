@@ -18,6 +18,20 @@ from unittest.mock import patch
 import switchyard as sy
 from switchyard import queue_windows
 
+# Frozen on-disk definition, independent of the current plugin's schema.
+SCHEMA_051 = """CREATE TABLE observations (
+    slot INTEGER NOT NULL, operation TEXT NOT NULL CHECK(operation IN ('overview', 'workloads', 'blockers', 'capacity', 'wait', 'dashboard')),
+    oldest REAL NOT NULL, newest REAL NOT NULL, reads INTEGER NOT NULL,
+    latency_ms REAL NOT NULL, max_latency_ms REAL NOT NULL,
+    partial INTEGER NOT NULL, unknown INTEGER NOT NULL,
+    busy INTEGER, waiting INTEGER, running_age INTEGER, waiting_age INTEGER,
+    running_samples INTEGER NOT NULL, waiting_samples INTEGER NOT NULL,
+    cpu_samples INTEGER NOT NULL, cpu_total REAL NOT NULL, cpu_peak REAL,
+    ram_samples INTEGER NOT NULL, ram_free INTEGER,
+    commit_samples INTEGER NOT NULL, commit_free INTEGER,
+    PRIMARY KEY(slot, operation)
+) STRICT, WITHOUT ROWID"""
+
 
 def local_call(data):
     return SimpleNamespace(
@@ -121,6 +135,32 @@ class History(unittest.TestCase):
             # A backward clock must not expose a sample from the future.
             clock.return_value -= 1
             self.assertEqual(sy.switchyard_history(self.call)["totals"]["reads"], 63)
+
+    def test_dashboard_and_tool_reads_partition_each_interval(self):
+        with patch.object(time, "time", return_value=1800000000) as clock:
+            empty = sy.switchyard_history(self.call)["totals"]
+            self.assertIn("dashboard_reads", empty)
+            self.assertEqual((empty["dashboard_reads"], empty["tool_reads"]), (0, 0))
+            sy.shared_workloads(self.call, {})
+            sy.shared_workloads(self.call, {})
+            clock.return_value += 900
+            token = sy.switchyard_overview(self.call)["token"]
+            sy.switchyard_wait(self.call, token, 0)
+            sy.switchyard_workloads(self.call)
+            clock.return_value += 900
+            sy.shared_workloads(self.call, {})
+            sy.switchyard_capacity(self.call)
+            sy.switchyard_blockers(self.call)
+            history = sy.switchyard_history(self.call, 1)
+        self.assertEqual(
+            [
+                (row["dashboard_reads"], row["tool_reads"], row["reads"])
+                for row in [history["totals"], *history["buckets"]]
+            ],
+            [(3, 5, 8), (2, 0, 2), (0, 3, 3), (1, 2, 3)],
+        )
+        for stats in history["operations"].values():
+            self.assertEqual(set(stats), {"reads", "mean_latency_ms", "max_latency_ms"})
 
     def test_opt_in_and_invalid_calls_do_not_touch_storage(self):
         settings = self.call.services.settings
@@ -359,6 +399,150 @@ class History(unittest.TestCase):
         )
         self.assertEqual(t["max_latency_ms"], 500)
         self.assertEqual(t["mean_latency_ms"], 281.25)
+
+    def test_gpu_coverage_uses_measured_reads_not_intervals_or_missing_values(self):
+        readings = iter([0.0, None, 30.0, 90.0, 20.0, None])
+        module = SimpleNamespace(gpu_percent=lambda: next(readings))
+        with (
+            patch.dict(sys.modules, {"switchyard.gpu_windows": module}),
+            patch.object(time, "time", return_value=1800000000) as clock,
+        ):
+            sy.switchyard_capacity(self.call)
+            sy.switchyard_capacity(self.call)
+            zero = sy.switchyard_history(self.call)["totals"]
+            self.assertEqual(zero["gpu_samples"], 1)
+            self.assertEqual(
+                (zero["mean_gpu_percent"], zero["max_gpu_percent"]), (0, 0)
+            )
+            sy.switchyard_capacity(self.call)
+            sy.shared_workloads(self.call, {})
+            clock.return_value += 900
+            sy.shared_workloads(self.call, {})
+            clock.return_value += 900
+            sy.shared_workloads(self.call, {})
+            history = sy.switchyard_history(self.call, 1)
+        self.assertEqual(
+            [
+                (
+                    r["reads"],
+                    r["gpu_samples"],
+                    r["mean_gpu_percent"],
+                    r["max_gpu_percent"],
+                )
+                for r in [history["totals"], *history["buckets"]]
+            ],
+            [(6, 4, 35, 90), (4, 3, 40, 90), (1, 1, 20, 20), (1, 0, None, None)],
+        )
+        self.assertNotIn("gpu_percent", history["totals"])
+
+    def test_gpu_store_reopens_with_exact_added_columns(self):
+        self.data.mkdir(parents=True)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute(SCHEMA_051)
+            db.execute(
+                "ALTER TABLE observations ADD COLUMN gpu_samples INTEGER NOT NULL DEFAULT 0"
+            )
+            db.execute(
+                "ALTER TABLE observations ADD COLUMN gpu_total REAL NOT NULL DEFAULT 0"
+            )
+            db.execute("ALTER TABLE observations ADD COLUMN gpu_peak REAL")
+            sql = db.execute("SELECT sql FROM sqlite_schema").fetchone()[0]
+        before = self.db.read_bytes()
+        result = sy.switchyard_history(self.call)
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertEqual(result["status"], "empty", sql)
+        self.assertIsNone(result["totals"]["max_gpu_percent"])
+        sy.switchyard_overview(self.call)
+        self.assertEqual(sy.switchyard_history(self.call)["totals"]["reads"], 1)
+
+    def seed_051(self):
+        self.data.mkdir(parents=True)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute(SCHEMA_051)
+            db.executemany(
+                """INSERT INTO observations VALUES (
+                    ?, 'dashboard', ?, ?, 4, 105.5, 45.5, 1, 1,
+                    2, 3, 90, 20, 2, 3, 2, 70.0, 50.0, 4, 400, 3, 300
+                )""",
+                [
+                    (1797408000, 1797408059, 1797408061),  # Straddles the cutoff.
+                    (1800000000, 1800000000, 1800000030),
+                ],
+            )
+            rows = db.execute("SELECT * FROM observations ORDER BY slot DESC")
+            return rows.fetchone()
+
+    def test_051_query_upgrades_retained_values_without_fabricating_gpu_samples(self):
+        retained = self.seed_051()
+        with patch.object(time, "time", return_value=1800000060):
+            history = sy.switchyard_history(self.call, 720)
+            self.assertEqual(history["status"], "ok")
+            totals = history["totals"]
+            self.assertEqual((totals["dashboard_reads"], totals["tool_reads"]), (4, 0))
+            self.assertEqual(totals["mean_cpu_percent"], 35)
+            self.assertEqual(totals["gpu_samples"], 0)
+            self.assertIsNone(totals["mean_gpu_percent"])
+            self.assertIsNone(totals["max_gpu_percent"])
+            with closing(sqlite3.connect(self.db)) as db:
+                rows = db.execute("SELECT * FROM observations").fetchall()
+                self.assertEqual(rows, [retained + (0, 0, None)])
+        self.assertEqual(self.restart_query(1800000060), history)
+
+    def test_051_upgrade_prune_and_first_write_roll_back_together(self):
+        self.seed_051()
+        before = self.db.read_bytes()
+        connect = sqlite3.connect
+        denied = []
+
+        def authorize(action, table, *_):
+            if action == sqlite3.SQLITE_INSERT and table == "observations":
+                denied.append(table)
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        def block_insert(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_authorizer(authorize)
+            return db
+
+        with (
+            patch.object(time, "time", return_value=1800000060),
+            patch.object(queue_windows, "resources", return_value={"gpu_percent": 20}),
+        ):
+            with patch.object(sqlite3, "connect", block_insert):
+                live = sy.shared_workloads(self.call, {})
+            self.assertEqual(live["gpu_percent"], 20)
+            self.assertEqual(denied, ["observations"])
+            self.assertEqual(self.db.read_bytes(), before)
+            self.assertEqual(self.stored(), (2, 1797408059))
+            sy.shared_workloads(self.call, {})
+            self.assertEqual(self.stored(), (1, 1800000000))
+        totals = self.restart_query(1800000060)["totals"]
+        self.assertEqual((totals["dashboard_reads"], totals["gpu_samples"]), (5, 1))
+        self.assertEqual(
+            (totals["mean_gpu_percent"], totals["max_gpu_percent"]), (20, 20)
+        )
+        self.assertEqual(self.restart_query(1802592001)["status"], "empty")
+        self.assertEqual(self.stored(), (0, None))
+
+    def test_partial_or_foreign_schema_is_not_an_upgrade_candidate(self):
+        statements = (
+            "ALTER TABLE observations ADD COLUMN gpu_samples INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE observations ADD COLUMN gpu_peak REAL",
+            "CREATE INDEX unexpected ON observations(reads)",
+        )
+        for index, statement in enumerate(statements):
+            with self.subTest(statement=statement):
+                self.data = self.root / f"foreign-{index}"
+                self.db = self.data / "history.sqlite3"
+                self.call = local_call(self.data)
+                self.seed_051()
+                with closing(sqlite3.connect(self.db)) as db:
+                    db.execute(statement)
+                before = self.db.read_bytes()
+                self.assert_unavailable()
+                self.assertEqual(sy.switchyard_overview(self.call)["busy"], 0)
+                self.assertEqual(self.db.read_bytes(), before)
 
     def test_busy_database_drops_write_without_stalling_or_poisoning_retry(self):
         sy.switchyard_overview(self.call)

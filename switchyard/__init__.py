@@ -279,7 +279,7 @@ def switchyard_blockers(call: ToolCall, project: str | None = None, limit: int =
 
 @plugin.tool
 def switchyard_capacity(call: ToolCall):
-    """Read Windows memory, commit headroom and CPU if sampled. The four-slot ceiling is not guaranteed capacity."""
+    """Read Windows memory, commit headroom, CPU and busiest GPU engine. Null means unmeasured. Free slots do not guarantee capacity."""
     return _observe(call, "capacity")
 
 
@@ -291,7 +291,7 @@ def switchyard_wait(call: ToolCall, token: str, timeout_seconds: float = 5):
 
 @plugin.tool
 def switchyard_history(call: ToolCall, hours: int = 24):
-    """Read opt-in local Windows queue observations and usage over 1–720 hours. Samples only, not continuous monitoring or job completions."""
+    """Read opt-in Windows queue history over 1–720 hours. Compare dashboard and tool reads, CPU and GPU samples, and memory headroom. Not continuous monitoring or job completions."""
     return _observe(call, "history", hours=hours)
 
 

@@ -69,6 +69,19 @@ def _cpu():
         return round(used, 1) if 0 <= used <= 100 else None
 
 
+def _gpu():
+    # An unavailable counter or provider must not hide CPU or memory readings.
+    try:
+        from .gpu_windows import gpu_percent
+
+        value = gpu_percent()
+        if type(value) in (float, int) and 0 <= value <= 100:
+            return round(float(value), 1)
+    except Exception:
+        pass
+    return None
+
+
 def resources():
     mem = _Memory(length=c.sizeof(_Memory))
     valid = _memory(mem)
@@ -76,6 +89,7 @@ def resources():
         "available_ram_bytes": mem.ram_free if valid else None,
         "available_commit_bytes": mem.commit_free if valid else None,
         "cpu_percent": _cpu(),
+        "gpu_percent": _gpu(),
     }
 
 
