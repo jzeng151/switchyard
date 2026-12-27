@@ -1,5 +1,5 @@
 name: switchyard
-version: 0.5.1
+version: 0.5.1+resources.1
 description: Observe the shared Windows queue with optional anonymous history, check project readiness, run approved checks and inspect this chat’s jobs and logs in Desktop.
 author: Switchyard contributors
 kind: standalone
@@ -10,7 +10,7 @@ config_schema:
   history_enabled:
     type: bool
     default: false
-    description: Store anonymous queue observation and usage aggregates locally for up to 30 days. No job details or labels.
+    description: Keep anonymous queue and resource samples and dashboard/tool read counts locally for up to 30 days. No job details or labels.
   projects:
     type: list
     description: Trusted entries with name, path and recipes. Omit for single-project mode. An empty list disables runs.

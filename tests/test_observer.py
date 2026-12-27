@@ -3,6 +3,7 @@
 import json
 import msvcrt
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -10,7 +11,7 @@ import unittest
 import _winapi
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import switchyard as sy
 from switchyard import queue_windows
@@ -124,6 +125,43 @@ class Observation(unittest.TestCase):
             unknown = sy.switchyard_capacity(self.call)
         self.assertIsNone(unknown["free"])
         self.assertGreater(unknown["available_ram_bytes"], 0)
+
+    def test_only_capacity_and_dashboard_take_optional_gpu_samples(self):
+        gpu = Mock(side_effect=[0.0, 47.36, OSError("PRIVATE-engine"), 100.0])
+        module = SimpleNamespace(gpu_percent=gpu)
+        with patch.dict(sys.modules, {"switchyard.gpu_windows": module}):
+            token = sy.switchyard_overview(self.call)["token"]
+            sy.switchyard_workloads(self.call)
+            sy.switchyard_blockers(self.call)
+            sy.switchyard_wait(self.call, token, 0)
+            sy.switchyard_history(self.call)
+            gpu.assert_not_called()
+            with patch.object(os, "scandir", wraps=os.scandir) as scans:
+                capacity = sy.switchyard_capacity(self.call)
+                dashboard = sy.shared_workloads(self.call, {"gpu_percent": 99})
+            self.assertEqual(scans.call_count, 2)
+            self.assertIn("gpu_percent", capacity)
+            self.assertEqual(capacity["gpu_percent"], 0.0)
+            self.assertEqual(dashboard["gpu_percent"], 47.4)
+            self.assertEqual(dashboard["token"], token)
+            failed = sy.shared_workloads(self.call, {})
+            self.assertIsNone(failed["gpu_percent"])
+            self.assertNotIn("PRIVATE", str(failed))
+            self.assertGreater(failed["available_ram_bytes"], 0)
+            self.assertEqual(sy.switchyard_capacity(self.call)["gpu_percent"], 100.0)
+            self.assertEqual(gpu.call_count, 4)
+
+        bad = (None, True, "PRIVATE", float("nan"), float("inf"), -0.01, 100.01)
+        for invalid in bad:
+            with self.subTest(invalid=invalid):
+                module = SimpleNamespace(gpu_percent=Mock(return_value=invalid))
+                with patch.dict(sys.modules, {"switchyard.gpu_windows": module}):
+                    self.assertIsNone(sy.switchyard_capacity(self.call)["gpu_percent"])
+        with patch.dict(sys.modules, {"switchyard.gpu_windows": None}):
+            missing = sy.switchyard_capacity(self.call)
+            self.assertIsNone(missing["gpu_percent"])
+            self.assertEqual(missing["token"], token)
+            self.assertGreater(missing["available_commit_bytes"], 0)
 
     def test_wait_stays_stable_until_the_queue_changes(self):
         self.ticket("a", running=time.time())

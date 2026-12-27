@@ -628,6 +628,7 @@ OVERVIEW_FIELDS = {
 }
 CAPACITY_FIELDS = OVERVIEW_FIELDS | {
     "cpu_percent",
+    "gpu_percent",
     "available_ram_bytes",
     "available_commit_bytes",
 }
@@ -666,7 +667,12 @@ def exercise_queue_panel(queue, record, row, session, configure):
         assert data["health"] == "ok" and data["slot_ceiling"] == 4
         assert (data["busy"], data["free"], data["waiting"]) == (1, 3, 127)
         assert data["sampled_at_unix_s"] >= record["since"]
-        resources = {"cpu_percent", "available_ram_bytes", "available_commit_bytes"}
+        resources = {
+            "cpu_percent",
+            "gpu_percent",
+            "available_ram_bytes",
+            "available_commit_bytes",
+        }
         assert resources <= set(data)
         assert set(data) == CAPACITY_FIELDS | {"rows"}
         rows = {item["id"]: item for item in data["rows"]}
@@ -696,9 +702,11 @@ def exercise_queue_panel(queue, record, row, session, configure):
         for path in extra:
             path.unlink()
     configure("plugins.entries.switchyard.settings.projects", "[]")
-    (anonymous,) = panel("another-session", "workloads")["rows"]
+    retry = panel("another-session", "workloads")
+    (anonymous,) = retry["rows"]
     assert anonymous["id"] == row["id"] and anonymous["project"] is None
     print("panel: one scan, 128 rows, partial read and anonymous retry")
+    return [data["gpu_percent"], partial["gpu_percent"], retry["gpu_percent"]]
 
 
 def exercise_observer(root, call, session, prompts, configure):
@@ -758,7 +766,11 @@ def exercise_observer(root, call, session, prompts, configure):
         for text in (session, "PRIVATE", root.name, path.name):
             assert text not in results
         assert call("cancel", job_id=row["id"]).get("error")
-        exercise_queue_panel(queue, record, row, session, configure)
+        samples = [capacity["gpu_percent"]]
+        samples.extend(exercise_queue_panel(queue, record, row, session, configure))
+        measured = [gpu for gpu in samples if gpu is not None]
+        for gpu in measured:
+            assert type(gpu) is float and 0 <= gpu <= 100 and gpu == round(gpu, 1)
         assert "error" in call("workloads", limit=0)
         assert "error" in call("blockers", project="../PRIVATE")
         assert "error" in call("wait", token="PRIVATE")
@@ -766,8 +778,18 @@ def exercise_observer(root, call, session, prompts, configure):
         assert history["status"] == "ok", history
         totals = history["totals"]
         assert totals["reads"] == 8 and totals["partial"] == 1, totals
+        assert (totals["dashboard_reads"], totals["tool_reads"]) == (3, 5)
+        for bucket in history["buckets"]:
+            assert bucket["dashboard_reads"] + bucket["tool_reads"] == bucket["reads"]
         assert totals["max_waiting"] == 127 and totals["max_busy"] == 1
         assert totals["ram_samples"] == 4 and totals["commit_samples"] == 4
+        assert totals["gpu_samples"] == len(measured)
+        assert totals["max_gpu_percent"] == max(measured, default=None)
+        if measured:
+            mean = sum(measured) / len(measured)
+            assert abs(totals["mean_gpu_percent"] - mean) <= 0.050000001
+        else:
+            assert totals["mean_gpu_percent"] is None
         operations = history["operations"]
         assert {key: value["reads"] for key, value in operations.items()} == {
             "overview": 1,

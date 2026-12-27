@@ -13,7 +13,7 @@ _RETENTION = 30 * 86400
 _OPERATIONS = ("overview", "workloads", "blockers", "capacity", "wait", "dashboard")
 
 # Only fixed identifiers and numeric measurements cross the storage boundary.
-_SCHEMA = f"""CREATE TABLE observations (
+_BASE_COLUMNS = f"""CREATE TABLE observations (
     slot INTEGER NOT NULL, operation TEXT NOT NULL CHECK(operation IN {_OPERATIONS}),
     oldest REAL NOT NULL, newest REAL NOT NULL, reads INTEGER NOT NULL,
     latency_ms REAL NOT NULL, max_latency_ms REAL NOT NULL,
@@ -22,16 +22,26 @@ _SCHEMA = f"""CREATE TABLE observations (
     running_samples INTEGER NOT NULL, waiting_samples INTEGER NOT NULL,
     cpu_samples INTEGER NOT NULL, cpu_total REAL NOT NULL, cpu_peak REAL,
     ram_samples INTEGER NOT NULL, ram_free INTEGER,
-    commit_samples INTEGER NOT NULL, commit_free INTEGER,
+    commit_samples INTEGER NOT NULL, commit_free INTEGER"""
+_CONSTRAINTS = """,
     PRIMARY KEY(slot, operation)
 ) STRICT, WITHOUT ROWID"""
+_GPU_COLUMNS = (
+    "gpu_samples INTEGER NOT NULL DEFAULT 0",
+    "gpu_total REAL NOT NULL DEFAULT 0",
+    "gpu_peak REAL",
+)
+# SQLite ADD COLUMN inserts each definition before the table constraints.
+_SCHEMA_051 = _BASE_COLUMNS + _CONSTRAINTS
+_SCHEMA = ", ".join((_BASE_COLUMNS, *_GPU_COLUMNS)) + _CONSTRAINTS
 
 _UPSERT = """INSERT INTO observations VALUES (
     :slot, :operation, :stamp, :stamp, 1, :ms, :ms, :partial, :unknown,
     :busy, :waiting, :running_age, :waiting_age,
     :running_age IS NOT NULL, :waiting_age IS NOT NULL,
     :cpu IS NOT NULL, coalesce(:cpu, 0), :cpu,
-    :ram IS NOT NULL, :ram, :headroom IS NOT NULL, :headroom
+    :ram IS NOT NULL, :ram, :headroom IS NOT NULL, :headroom,
+    :gpu IS NOT NULL, coalesce(:gpu, 0), :gpu
 ) ON CONFLICT(slot, operation) DO UPDATE SET
     oldest=min(oldest, :stamp), newest=max(newest, :stamp), reads=reads+1,
     latency_ms=latency_ms+:ms, max_latency_ms=max(max_latency_ms, :ms),
@@ -47,13 +57,17 @@ _UPSERT = """INSERT INTO observations VALUES (
     ram_samples=ram_samples+excluded.ram_samples,
     ram_free=coalesce(min(ram_free, :ram), ram_free, :ram),
     commit_samples=commit_samples+excluded.commit_samples,
-    commit_free=coalesce(min(commit_free, :headroom), commit_free, :headroom)
+    commit_free=coalesce(min(commit_free, :headroom), commit_free, :headroom),
+    gpu_samples=gpu_samples+excluded.gpu_samples, gpu_total=gpu_total+excluded.gpu_total,
+    gpu_peak=coalesce(max(gpu_peak, :gpu), gpu_peak, :gpu)
 """
 
 _USAGE = """coalesce(sum(reads), 0) AS reads,
     round(sum(latency_ms)/sum(reads), 3) AS mean_latency_ms,
     round(max(max_latency_ms), 3) AS max_latency_ms"""
 _TOTALS = f"""{_USAGE},
+    coalesce(sum(reads) FILTER (WHERE operation = 'dashboard'), 0) AS dashboard_reads,
+    coalesce(sum(reads) FILTER (WHERE operation <> 'dashboard'), 0) AS tool_reads,
     min(oldest) AS oldest_sample_unix_s, max(newest) AS newest_sample_unix_s,
     count(DISTINCT slot) AS sampled_slots,
     coalesce(sum(reads-partial-unknown), 0) AS occupancy_samples,
@@ -68,7 +82,9 @@ _TOTALS = f"""{_USAGE},
     coalesce(sum(ram_samples), 0) AS ram_samples, min(ram_free) AS min_available_ram_bytes,
     coalesce(sum(commit_samples), 0) AS commit_samples,
     min(commit_free) AS min_available_commit_bytes,
-    0 AS gpu_samples, NULL AS mean_gpu_percent"""
+    coalesce(sum(gpu_samples), 0) AS gpu_samples,
+    round(sum(gpu_total)/sum(gpu_samples), 1) AS mean_gpu_percent,
+    max(gpu_peak) AS max_gpu_percent"""
 
 
 def _check(policy, path):
@@ -142,10 +158,17 @@ def _database(services):
         db.execute("PRAGMA secure_delete=ON")
         db.execute("PRAGMA journal_mode=MEMORY")
         db.execute("BEGIN IMMEDIATE")
-        schema = db.execute("SELECT sql FROM sqlite_schema LIMIT 2").fetchall()
+        inspect = "SELECT sql FROM sqlite_schema LIMIT 2"
+        schema = [row[0] for row in db.execute(inspect)]
+        if schema == [_SCHEMA_051]:
+            # Constant defaults avoid copying rows. Keep the upgrade, retention
+            # and the triggering read/write in the same rollback boundary.
+            for column in _GPU_COLUMNS:
+                db.execute(f"ALTER TABLE observations ADD COLUMN {column}")
+            schema = [row[0] for row in db.execute(inspect)]
         if not schema and empty:
             db.execute(_SCHEMA)
-        elif len(schema) != 1 or schema[0][0] != _SCHEMA:
+        elif schema != [_SCHEMA]:
             raise ValueError
         now = time.time()
         # Use the slot index, but test the actual oldest timestamp. Never
@@ -206,6 +229,7 @@ def record(call, operation, result, rows, elapsed):
             running_age=_number(age("running"), stamp),
             waiting_age=_number(age("waiting"), stamp),
             cpu=_number(result.get("cpu_percent"), 100, integer=False),
+            gpu=_number(result.get("gpu_percent"), 100, integer=False),
             ram=_number(result.get("available_ram_bytes"), 2**63 - 1),
             headroom=_number(result.get("available_commit_bytes"), 2**63 - 1),
         )
