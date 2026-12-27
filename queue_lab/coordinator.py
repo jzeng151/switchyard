@@ -11,7 +11,7 @@ import threading
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 
 from .recovery import RetryTransition, StorageBusy
 
@@ -94,11 +94,16 @@ class Running:
     reason: str | None = None
     drain_by: float | None = None
 
-    def poll(self, timeout):
+    def drained_exit(self):
         code = native.poll(self.process, 0)
-        if code is not None and not native.active(self.tree):
+        if code is None or native.active(self.tree):
+            return None
+        return code
+
+    def poll(self, timeout):
+        code = self.drained_exit()
+        if code is not None:
             state = self.reason or ("failed" if code else "succeeded")
-            self.handles.close()
             return Result(state, code, self.started, monotonic())
         if not self.reason and monotonic() >= self.started + timeout:
             self.reason = "timed_out"
@@ -168,6 +173,7 @@ class Queue:
         self._closed = True
         self._stop_saved = False
         self._error = None
+        self._drain_unverified = False
         self._thread = threading.Thread(target=self._run, name="fixture-queue")
         self._supervisor = threading.Thread(
             target=self._watch, name="fixture-supervisor"
@@ -319,6 +325,8 @@ class Queue:
                     "unsaved. Release the lock and reopen the same queue. "
                     "Unconfirmed jobs may be interrupted; queued jobs may resume."
                 )
+            if self._drain_unverified:
+                message += " Could not confirm empty process trees."
             if cleanup_error is not None:
                 message += (
                     f" Scratch cleanup also failed: {type(cleanup_error).__name__}."
@@ -468,6 +476,7 @@ class Queue:
                             result := run.poll(job.timeout)
                         ):
                             self._drained[job] = result
+                            run.handles.close()
                             if self._journal:
                                 self._changed.notify_all()
                             else:
@@ -479,9 +488,36 @@ class Queue:
                     self._changed.wait(0.01 if live else None)
             except BaseException as exc:
                 self._fail(exc)
-            finally:
-                for run in self._active.values():
-                    run.handles.close()
+            # Failure stops admission. Snapshot only trees whose handles are
+            # still open, then let clients observe the error while we drain.
+            live_runs = [r for j, r in self._active.items() if j not in self._drained]
+        self._abort_active(live_runs)
+
+    def _abort_active(self, runs):
+        # Kill-on-close alone can race scratch deletion: Windows may still
+        # have a descendant using its workspace as the current directory.
+        deadline = monotonic() + 5
+        stopping = []
+        try:
+            for run in runs:
+                try:
+                    native.terminate(run.tree, 130)
+                    stopping.append(run)
+                except OSError:
+                    run.handles.close()  # Fall back to kill-on-close.
+                    self._drain_unverified = True
+            for run in stopping:
+                try:
+                    while run.drained_exit() is None:
+                        if monotonic() >= deadline:
+                            self._drain_unverified = True
+                            break
+                        sleep(0.01)
+                except OSError:
+                    self._drain_unverified = True
+        finally:
+            for run in runs:
+                run.handles.close()
 
     def _next(self):
         if self._closed and not self._stop_saved:
