@@ -35,36 +35,45 @@ class Recipe:
     preview: str = ""
 
 
-def local_file(path):
+def local_file(path, problem):
     if (
         not path.is_absolute()
         or path.drive.startswith("\\\\")
         or not path.is_file()
         or path.resolve(strict=True) != path
     ):
-        raise ValueError(f"Missing or redirected local file: {path}")
+        raise ValueError(problem)
     return path
 
 
 def npm_recipe(root, node, name, manifest):
     if (root / ".npmrc").exists():
         raise ValueError("Use an npm project without a local .npmrc")
-    data = json.loads(manifest.decode("utf-8-sig"))
-    scripts = data.get("scripts") if isinstance(data, dict) else None
+    scripts = manifest.get("scripts")
     action = name.removeprefix("npm-")
-    if not isinstance(scripts, dict) or not scripts.get(action):
-        raise ValueError(f"Missing npm {action} script")
+    if not isinstance(scripts, dict) or action not in scripts:
+        raise ValueError(
+            f"Define scripts.{action} in package.json or select a different recipe."
+        )
     selected = {
         key: scripts[key]
         for key in ("pre" + action, action, "post" + action)
         if key in scripts
     }
-    if not all(isinstance(cmd, str) and cmd.strip() for cmd in selected.values()):
-        raise ValueError("Invalid npm script")
+    for key, command in selected.items():
+        if not isinstance(command, str) or not command.strip():
+            raise ValueError(
+                f"Set scripts.{key} in package.json to a nonempty command."
+            )
     preview = json.dumps(selected, ensure_ascii=True)
     if len(preview) > 1500:
-        raise ValueError("Script list too long for approval")
-    cli = local_file(node.parent / "node_modules/npm/bin/npm-cli.js")
+        raise ValueError(
+            "Shorten the npm scripts in package.json so the approval preview fits 1,500 characters."
+        )
+    cli = local_file(
+        node.parent / "node_modules/npm/bin/npm-cli.js",
+        "Cannot find a direct npm-cli.js beside Node. Set node_executable to a Node installation with bundled npm.",
+    )
     return (
         cli,
         (
@@ -80,29 +89,75 @@ def npm_recipe(root, node, name, manifest):
     )
 
 
+def invalid_constant(_value):
+    # Python's decoder otherwise accepts NaN and Infinity in package.json.
+    raise ValueError("Invalid JSON number")
+
+
+def read_package(root):
+    package = local_file(
+        root / "package.json",
+        "Use a project with a readable, non-redirected package.json at its root.",
+    )
+    try:
+        with package.open("rb") as stream:
+            raw = stream.read(2_000_001)
+    except OSError as exc:
+        raise ValueError(
+            "Cannot read package.json. Check permissions and file locks."
+        ) from exc
+    if len(raw) > 2_000_000:
+        raise ValueError("Reduce package.json to at most 2,000,000 bytes.")
+    try:
+        manifest = json.loads(raw.decode("utf-8-sig"), parse_constant=invalid_constant)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(
+            "Fix package.json: use valid UTF-8 JSON without excessive nesting."
+        ) from exc
+    if not isinstance(manifest, dict):
+        raise ValueError("Use a JSON object at the top level of package.json.")
+    return raw, manifest
+
+
 def resolve(root, name="unittest", executable=""):
     if name == "unittest":
         return Recipe(name, tuple(recipe()))
     if name not in RECIPES:
         raise ValueError("Unknown Switchyard recipe")
-    node = local_file(Path(executable))
+    if not isinstance(executable, (str, Path)) or not str(executable).strip():
+        raise ValueError(
+            "Set node_executable to the absolute path of a trusted local node.exe."
+        )
+    node = Path(executable)
+    node_error = "Set node_executable to an existing absolute local node.exe file without redirects."
     if node.name.lower() != "node.exe":
-        raise ValueError("Configure an absolute node.exe path")
-    package = local_file(root / "package.json")
-    if package.stat().st_size > 2_000_000:
-        raise ValueError("Oversized package.json")
-    raw = package.read_bytes()
-    if name == "playwright":
-        cli = local_file(root / "node_modules/@playwright/test/cli.js")
-        flags, preview = ("test", "--workers=1"), ""
-    elif name == "vitest":
-        cli = local_file(root / "node_modules/vitest/vitest.mjs")
-        flags, preview = ("run", "--maxWorkers=2"), ""
+        raise ValueError(node_error)
+    local_file(node, node_error)
+    raw, manifest = read_package(root)
+    if name.startswith("npm-"):
+        cli, flags, preview = npm_recipe(root, node, name, manifest)
     else:
-        cli, flags, preview = npm_recipe(root, node, name, raw)
+        if name == "playwright":
+            entry, flags = (
+                "node_modules/@playwright/test/cli.js",
+                ("test", "--workers=1"),
+            )
+        else:
+            entry, flags = "node_modules/vitest/vitest.mjs", ("run", "--maxWorkers=2")
+        cli = local_file(
+            root / entry,
+            f"Missing or redirected {entry}. Check the project's installed dependencies and use a direct local file.",
+        )
+        preview = ""
     st = node.stat()
     digest = hashlib.sha256(raw)
-    digest.update(hashlib.sha256(cli.read_bytes()).digest())
+    try:
+        with cli.open("rb") as stream:
+            digest.update(hashlib.file_digest(stream, "sha256").digest())
+    except OSError as exc:
+        raise ValueError(
+            f"Cannot read {cli.name}. Check permissions and file locks."
+        ) from exc
     digest.update(str((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)).encode())
     return Recipe(name, (str(node), str(cli), *flags), digest.hexdigest(), preview)
 
@@ -233,8 +288,10 @@ def worktree_identity(root, name="unittest"):
     result = []
     for p in (root, root / "tests") if name == "unittest" else (root,):
         if not p.is_absolute() or not p.is_dir() or p.resolve(strict=True) != p:
+            if p == root:
+                raise ValueError("Configure an existing, direct project directory.")
             raise ValueError(
-                "Trusted project or tests directory is missing or redirected"
+                "Provide a direct tests/ directory at the project root for unittest discovery."
             )
         st = p.stat()
         result.append([st.st_dev, st.st_ino])

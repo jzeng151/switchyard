@@ -1,0 +1,12 @@
+{
+  "name": "switchyard-panel-tests",
+  "private": true,
+  "devDependencies": {
+    "@tanstack/react-query": "5.108.4",
+    "@testing-library/dom": "10.4.2",
+    "@testing-library/react": "16.3.3",
+    "jsdom": "29.1.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  }
+}

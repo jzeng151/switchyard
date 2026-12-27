@@ -74,7 +74,7 @@ def select(settings, project, recipe):
     if mode == "single":
         if project is not None or recipe is not None:
             raise ValueError(
-                "Single-project mode: call switchyard_run without arguments"
+                "Single-project mode: call switchyard_check or switchyard_run without arguments"
             )
         if not projects:
             raise ValueError("Configure a trusted project first")
