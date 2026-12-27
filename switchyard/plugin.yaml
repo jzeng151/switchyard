@@ -1,10 +1,10 @@
 name: switchyard
-version: 0.4.0
-description: Run approved Windows checks and inspect this chat’s jobs, possible duplicates, resource use and logs in Desktop.
+version: 0.4.1
+description: Check project readiness, run approved Windows checks and inspect this chat’s jobs, possible duplicates, resource use and logs in Desktop.
 author: Switchyard contributors
 kind: standalone
 requires_hermes: ">=1.1.0"
-provides_tools: [switchyard_cancel, switchyard_logs, switchyard_projects, switchyard_run, switchyard_status]
+provides_tools: [switchyard_cancel, switchyard_check, switchyard_logs, switchyard_projects, switchyard_run, switchyard_status]
 provides_hooks: [agent_loop_stopped, on_session_end, on_session_finalize, post_approval_response, pre_tool_call]
 config_schema:
   projects:

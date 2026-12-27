@@ -1,4 +1,4 @@
-# Switchyard · Windows runner 0.4.0
+# Switchyard · Windows runner 0.4.1
 
 Run checks in **trusted local worktrees** from one Windows Hermes profile. Each run needs your approval. This development build is not a queue. Run the isolated test below before considering a pilot. It does not install anything into your profile. Do not point it at untrusted code: all recipes execute project code under your Windows account. Job Objects manage lifetime, not security isolation.
 
@@ -19,6 +19,7 @@ For only the end-to-end Hermes exercise: `python -B -X utf8 -m unittest tests.te
 `switchyard_run` has no command parameter. It accepts only the projects and recipes you configure. It requests a fresh decision identifying the full interpreter, flags, worktree and limit. The default recipe is `python -I -B -X utf8 -m unittest discover -s tests`. Use an ordinary project whose tests can run with this isolated interpreter; it does not activate project virtual environments or install dependencies. Non-local backends and missing terminal grants are refused. The plugin expects an interactive approval-capable surface with an actual approval event. If the host silently skips approvals it will not authorize test execution. Choose **once** when prompted; any remembered approval is specific to that single submission.
 
 - `switchyard_projects()` lists the mode, project names and allowed recipes. It does not return paths, open worktrees or check dependencies. A listed recipe can still fail its launch checks.
+- `switchyard_check(project="web", recipe="vitest")` checks the selected recipe's local prerequisites without requesting approval or running project code. Use `switchyard_check()` in single-project mode.
 - `switchyard_run(project="web", recipe="vitest")` in registry mode, or `switchyard_run()` in single-project mode, requests a finite background terminal process. The receipt identifies the project, recipe, job ID and Hermes process ID. A launch receipt is not success. New requests start separately, not in a queue. Do not resubmit to check progress.
 - `switchyard_status(job_id)` reads execution state, exit code, output completeness, cleanup and input evidence. `starting`, `running` and `stopping` are not final. The 60-second startup window starts at approval, not when you received the prompt. A supervisor that has already lost its lock gets no grace period. `cleanup_unverified` means do not assume success or retry automatically. Inspect the isolated process and activity before intervening. For Python, input samples cover relative names and bytes of Python files under `tests`, not all application code. See the Node scope below.
 - `switchyard_logs(job_id)` reads the last 64 KiB of each stream, decoded as UTF-8 with replacement and passed through Hermes redaction. `stdout_truncated` and `stderr_truncated` on logs and status are separate from pipe EOF (`output_complete`). Redaction cannot guarantee secret removal. Use non-sensitive tests. Raw bounded tails and run metadata stay on disk in the profile's `plugin-data/switchyard/jobs` directory until manually removed. Do not share that folder. Never remove an active job directory.
@@ -96,9 +97,21 @@ Ask “List my Switchyard projects, then request Vitest for web.” The agent ca
 - Changing the selected path or withdrawing the selected recipe while approval is pending invalidates that request. List again and make a fresh request. Changing settings does not stop already approved runs. Use cancellation instead.
 - Desktop shows the submitted name and recipe in the list, details and cancellation prompt. Renaming a project does not relabel history. Single-project and older jobs show only the recipe. The pane cannot edit settings or launch checks.
 
+## Check readiness before a run
+
+Ask “Is web ready for Vitest? Don’t run it.” Use `switchyard_projects()` to find the name and allowed recipes, then `switchyard_check(project="web", recipe="vitest")`. For example, if Node is not configured:
+
+```json
+{"ready": false, "error": "Set node_executable to the absolute path of a trusted local node.exe."}
+```
+
+Fix the first reported problem and check again. A successful check returns `{"ready": true, "project": "web", "recipe": "vitest"}`. The project is `null` in single-project mode. `switchyard_run` repeats the same checks, returns the same `error` for a blocker, and still requires a fresh approval to launch. A passing check does not reserve a job or authorize a later run.
+
+The check validates the selected directory, terminal and worktree policy, timeout, and the prerequisites below. It reads local recipe files, not the whole project. It does not return absolute paths or script bodies, fingerprint source inputs, install packages, contact a registry, create a job or add a Desktop entry. It cannot prove that a binary works, tests exist, every transitive dependency or browser is installed, or an approval prompt will reach you.
+
 ## Built-in recipes
 
-The operator chooses which checks to allow. For Node recipes, also set `plugins.entries.switchyard.settings.node_executable` to a trusted absolute path, e.g. `C:/Program Files/nodejs/node.exe`. The selected root must have `package.json` and already-installed dependencies. Use a stable, standalone checkout, not a workspace package or a junction to another directory. No downloads or installation by the runner. A direct CLI must be a regular local file at the path shown; symlink-based installs are unsupported. The integration suite itself requires Node with its bundled npm on PATH in addition to the Python prerequisites.
+The operator chooses which checks to allow. For Node recipes, also set `plugins.entries.switchyard.settings.node_executable` to a trusted absolute path, e.g. `C:/Program Files/nodejs/node.exe`. All Node recipes require a UTF-8 `package.json` containing a JSON object (at most 2,000,000 bytes) and already-installed dependencies. Use a stable, standalone checkout, not a workspace package or a junction to another directory. No downloads or installation by the runner. A direct CLI must be a regular local file at the path shown; symlink-based installs are unsupported. The integration suite itself requires Node with its bundled npm on PATH in addition to the Python prerequisites.
 
 | Setting | Actual workload |
 |---|---|

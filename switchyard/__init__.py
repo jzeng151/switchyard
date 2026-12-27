@@ -26,7 +26,12 @@ def require_local(services):
 def resolve_project(services, project, recipe):
     require_local(services)
     path, name = registry.select(services.settings, project, recipe)
-    root = path.resolve(strict=True)
+    try:
+        root = path.resolve(strict=True)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ValueError(
+            "Cannot open the project directory. Check the configured path and access permissions."
+        ) from exc
     if project is not None and root != path:
         raise ValueError("Choose a direct worktree path, not a redirected directory")
     if root.drive.startswith("\\\\"):
@@ -39,17 +44,26 @@ def resolve_project(services, project, recipe):
             "Unsupported character in the worktree path. Configure a checkout "
             "using letters, numbers, spaces, hyphens or underscores for folder names."
         )
-    seconds = int(services.settings.get("timeout_seconds", 300))
-    if not 1 <= seconds <= 3600:
-        raise ValueError("Invalid timeout")
+    seconds = services.settings.get("timeout_seconds", 300)
+    timeout_error = "Set timeout_seconds to a whole number from 1 to 3600."
+    if isinstance(seconds, str):
+        try:
+            seconds = int(seconds)
+        except ValueError as exc:
+            raise ValueError(timeout_error) from exc
+    if type(seconds) is not int or not 1 <= seconds <= 3600:
+        raise ValueError(timeout_error)
+    identity = runner.worktree_identity(root, name)
     plan = runner.resolve(
         root,
         name,
         services.settings.get("node_executable", ""),
     )
     if plan.preview and services.redaction.redact(plan.preview) != plan.preview:
-        raise ValueError("Refusing to display sensitive scripts for approval")
-    return root, seconds, plan, runner.worktree_identity(root, plan.name)
+        raise ValueError(
+            "Remove sensitive values from npm scripts before requesting approval."
+        )
+    return root, seconds, plan, identity
 
 
 @dataclass
@@ -73,7 +87,7 @@ class Launch:
                 self.plan,
                 self.identity,
             )
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, RuntimeError):
             return False
 
 
@@ -221,16 +235,38 @@ def switchyard_projects(call: ToolCall):
     }
 
 
+def preflight(call, project, recipe):
+    if not call.session_id or call.interrupted:
+        raise ValueError("No active session")
+    try:
+        return resolve_project(call.services, project, recipe)
+    except (OSError, RuntimeError, TypeError, UnicodeError) as exc:
+        # Raw filesystem and decoding errors can include private paths or data.
+        raise ValueError(
+            "Check the project settings, file permissions and local dependencies."
+        ) from exc
+
+
+@plugin.tool
+def switchyard_check(
+    call: ToolCall, project: str | None = None, recipe: str | None = None
+):
+    """Check local prerequisites without approval or execution. Use both names from switchyard_projects in registry mode; omit both in single-project mode. Readiness is not a test result."""
+    try:
+        _, _, plan, _ = preflight(call, project, recipe)
+    except ValueError as exc:
+        return {"ready": False, "error": str(exc)}
+    return {"ready": True, "project": project, "recipe": plan.name}
+
+
 @plugin.tool
 def switchyard_run(
     call: ToolCall, project: str | None = None, recipe: str | None = None
 ):
     """Request one approved Windows check. Supply both name and recipe from switchyard_projects in registry mode; omit both in single-project mode."""
-    if not call.session_id or call.interrupted:
-        return {"error": "No active session"}
     try:
-        root, seconds, plan, identity = resolve_project(call.services, project, recipe)
-    except (OSError, ValueError, TypeError) as exc:
+        root, seconds, plan, identity = preflight(call, project, recipe)
+    except ValueError as exc:
         return {"error": str(exc)}
     folder = jobs(call.services)
     hints = duplicates.find(folder, call.session_id, root, seconds, plan, identity)

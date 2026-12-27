@@ -19,6 +19,9 @@ class Hermes(unittest.TestCase):
     def test_project_registry_in_isolated_home(self):
         self.run_isolated("registry")
 
+    def test_readiness_in_isolated_home(self):
+        self.run_isolated("readiness")
+
     def run_isolated(self, scenario):
         scratch = Path(os.environ["HERMES_HOME"]) / "cache/scratch"
         scratch.mkdir(parents=True, exist_ok=True)
@@ -472,6 +475,143 @@ def exercise_registry_overlap(root, other, call, session, status):
                 process_registry.wait(item["process"], timeout=8)
 
 
+def exercise_readiness(root, call, session, prompts, configure):
+    import msvcrt
+    import shutil
+    from terminal_backends.process_registry import process_registry
+    from tools.terminal_tool import set_approval_callback
+
+    prefix = "plugins.entries.switchyard.settings."
+    configure(prefix + "recipe", "vitest")
+    failed = call("run")
+    assert (
+        "node_executable" in failed.get("error", "") and "node.exe" in failed["error"]
+    ), failed
+    result = call("check")
+    assert result == {"ready": False, **failed}, result
+    configure(prefix + "recipe", "unittest")
+    assert call("check") == {"ready": True, "project": None, "recipe": "unittest"}
+
+    def blocked(fragment, **args):
+        result = call("check", **args)
+        assert result.get("ready") is False and fragment in result.get("error", ""), (
+            result
+        )
+        assert call("run", **args) == {"error": result["error"]}, result
+        assert "trusted project" not in str(result) and "private" not in str(result), (
+            result
+        )
+
+    blocked("without arguments", project="api", recipe="unittest")
+    missing = root.with_name("private-missing")
+    entries = [
+        dict(
+            name="api",
+            path=root.as_posix(),
+            recipes=["unittest", "vitest", "playwright", "npm-test", "npm-build"],
+        ),
+        dict(name="other", path=missing.as_posix(), recipes=["unittest"]),
+    ]
+    configure(prefix + "projects", json.dumps(entries))
+    assert len(call("projects")["projects"]) == 2
+    blocked("switchyard_projects")
+    blocked("switchyard_projects", project="other", recipe="vitest")
+    api = dict(project="api", recipe="unittest")
+    assert call("check", **api) == {"ready": True, **api}
+    blocked("project directory", project="other", recipe="unittest")
+    (root / "tests").rename(root / "away")
+    blocked("tests/", **api)
+    (root / "away").rename(root / "tests")
+    assert call("check", **api)["ready"]
+    unsupported = root.with_name("private's checkout")
+    unsupported.mkdir()
+    configure(
+        prefix + "projects",
+        json.dumps([entries[0], dict(entries[1], path=unsupported.as_posix())]),
+    )
+    blocked("worktree path", project="other", recipe="unittest")
+    configure(prefix + "timeout_seconds", "0")
+    blocked("timeout_seconds", **api)
+    configure(prefix + "timeout_seconds", "300")
+
+    vitest = dict(project="api", recipe="vitest")
+    node = Path(shutil.which("node.exe"))
+    for path in ("node.exe", (missing / "node.exe").as_posix(), sys.executable):
+        configure(prefix + "node_executable", path)
+        blocked("node_executable", **vitest)
+    configure(prefix + "node_executable", node.as_posix())
+    blocked("package.json", **vitest)
+    package = root / "package.json"
+    package.write_text("{}")
+    blocked("node_modules/vitest/vitest.mjs", **vitest)
+    playwright = dict(project="api", recipe="playwright")
+    blocked("node_modules/@playwright/test/cli.js", **playwright)
+    cli = root / "node_modules/vitest/vitest.mjs"
+    cli.parent.mkdir(parents=True)
+    cli.write_text('console.log("private script")')
+    assert call("check", **vitest) == {"ready": True, **vitest}
+    cli.unlink()
+    blocked("vitest.mjs", **vitest)
+    npm = dict(project="api", recipe="npm-test")
+    for data in (
+        b'{"invalid":NaN}',
+        b"private",
+        b"[]",
+        b"\xff",
+        b"[" * 1200 + b"]" * 1200,
+    ):
+        package.write_bytes(data)
+        blocked("package.json", **npm)
+        blocked("package.json", **vitest)
+    package.write_text("{}")
+    blocked("scripts.test", **npm)
+    package.write_text(json.dumps({"scripts": {"test": "echo private", "pretest": 42}}))
+    blocked("scripts.pretest", **npm)
+    package.write_text(json.dumps({"scripts": {"test": "echo private"}}))
+    blocked("scripts.build", project="api", recipe="npm-build")
+    assert call("check", **npm) == {"ready": True, **npm}
+    (root / ".npmrc").touch()
+    blocked(".npmrc", **npm)
+    (root / ".npmrc").unlink()
+    isolated_node = root / "node.exe"
+    isolated_node.touch()
+    configure(prefix + "node_executable", isolated_node.as_posix())
+    blocked("npm-cli.js", **npm)
+    configure(prefix + "node_executable", node.as_posix())
+
+    with package.open("r+b") as handle:
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        blocked("package.json", **npm)
+    cli.write_text('console.log("private script")')
+    with cli.open("r+b") as handle:
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        blocked("vitest.mjs", **vitest)
+    configure("terminal.backend", "ssh")
+    blocked("local Windows terminal", **api)
+    configure("terminal.backend", "local")
+    assert call("check", **vitest) == {"ready": True, **vitest}
+    assert not prompts and not panel(session, "list")["jobs"]
+    assert not (root / "launched").exists()
+    assert not any(Path(os.environ["HERMES_HOME"]).glob("**/jobs/*/session.json"))
+
+    # Readiness never authorizes a launch. The corrected selection needs a new decision.
+    assert call("run", **vitest).get("error") and len(prompts) == 1
+    assert not panel(session, "list")["jobs"]
+
+    def approve(command, desc, **kwargs):
+        prompts.append(desc)
+        return "once"
+
+    set_approval_callback(approve)
+    receipt = call("run", **vitest)
+    assert len(prompts) == 2 and "api / vitest" in prompts[-1], receipt
+    assert process_registry.wait(receipt["process"], timeout=12)["exit_code"] == 0
+    job = receipt["job_id"]
+    assert call("status", job_id=job)["state"] == "succeeded"
+    assert "private script" in call("logs", job_id=job)["stdout"]
+    assert [row["job_id"] for row in panel(session, "list")["jobs"]] == [job]
+
+
 def exercise():
     # Never run test-only configuration or approval callbacks in a live profile.
     tmp = Path.cwd()
@@ -545,6 +685,10 @@ def exercise():
                 raise AssertionError(str(a)[:500])
             time.sleep(0.08)
 
+    if sys.argv[1:] == ["readiness"]:
+        exercise_readiness(root, call, session, prompts, set_config_value)
+        print("integration OK")
+        return
     if sys.argv[1:] == ["registry"]:
         exercise_registry(
             root, call, session, prompts, status, set_config_value, answer
@@ -761,5 +905,9 @@ def exercise():
     print("integration OK")
 
 
-if __name__ == "__main__" and sys.argv[1:] in (["fixture"], ["registry"]):
+if __name__ == "__main__" and sys.argv[1:] in (
+    ["fixture"],
+    ["registry"],
+    ["readiness"],
+):
     exercise()
