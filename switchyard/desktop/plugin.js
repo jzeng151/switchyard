@@ -51,26 +51,38 @@ function FocusedPane() {
   return h(Views, { key: JSON.stringify(key), scope: { key, route, sessionId } })
 }
 
+function Selector({ name, options, selected, select }) {
+  return h('div', { role: 'group', 'aria-label': name, style: {
+    display: 'flex', flexShrink: 0, padding: 3, gap: 3, marginBottom: 12, borderRadius: 8,
+    border: rule, background: 'var(--ui-bg-tertiary)',
+  } }, options.map(label => h(Button, {
+    key: label, type: 'button', size: 'sm', variant: 'ghost', 'aria-pressed': selected === label,
+    onClick: () => select(label), style: {
+      flex: label === 'Shared queue' ? 1.3 : 1, minWidth: 0, whiteSpace: 'normal', height: 'auto', padding: '5px 2px',
+      color: selected === label ? 'var(--ui-text-primary)' : 'var(--ui-text-secondary)',
+      background: selected === label ? 'var(--ui-bg-quaternary)' : undefined,
+      boxShadow: selected === label ? 'inset 0 -2px var(--ui-accent)' : undefined,
+    },
+  }, label)))
+}
+
+const views = { 'This chat': Jobs, 'Shared queue': SharedQueue, History }
 function Views({ scope }) {
   const [selected, select] = useState('This chat')
   // In short splits, let the pane scroll the selector away before the region collapses.
-  return h('div', { style: { display: 'flex', flexDirection: 'column', minHeight: '6rem', height: '100%' } },
-    h('div', { role: 'group', 'aria-label': 'Switchyard view', style: {
-      display: 'flex', padding: 3, gap: 3, marginBottom: 12, borderRadius: 8,
-      border: rule, background: 'var(--ui-bg-tertiary)',
-    } }, ['This chat', 'Shared queue'].map(label => h(Button, {
-      key: label, type: 'button', size: 'sm', variant: 'ghost', 'aria-pressed': selected === label,
-      onClick: () => select(label), style: {
-        flex: 1, minWidth: 0, whiteSpace: 'normal', height: 'auto', padding: '5px 4px',
-        color: selected === label ? 'var(--ui-text-primary)' : 'var(--ui-text-secondary)',
-        background: selected === label ? 'var(--ui-bg-quaternary)' : undefined,
-        boxShadow: selected === label ? 'inset 0 -2px var(--ui-accent)' : undefined,
-      },
-    }, label))),
+  return h('div', { className: 'switchyard-views', style: {
+    display: 'flex', flexDirection: 'column', minHeight: '6rem', height: '100%',
+  } },
+    // Selection uses a shadow. Keep a separate ring even on SDK buttons with a shadow-based focus style.
+    h('style', null, `.switchyard-views > [role="group"] button:focus-visible,
+      .switchyard-views [aria-label="History"] :is(button, summary):focus-visible {
+      outline: 2px solid currentColor !important; outline-offset: 0 !important;
+    }`),
+    h(Selector, { name: 'Switchyard view', options: Object.keys(views), selected, select }),
     // Unmount the other view: no hidden polling, logs or armed confirmations.
     h('div', { key: selected, role: 'region', 'aria-label': selected, tabIndex: 0,
-      style: { overflow: 'auto', minHeight: 0, padding: 2, flex: 1 } },
-      h(selected === 'This chat' ? Jobs : SharedQueue, { scope })))
+      style: { overflow: 'auto', minHeight: '2.5rem', padding: 2, flex: 1 } },
+      h(views[selected], { scope })))
 }
 
 function assertFocused({ route, sessionId }) {
@@ -83,12 +95,13 @@ function assertFocused({ route, sessionId }) {
   }
 }
 
-async function request(scope, action, jobId) {
+async function request(scope, action, argument) {
   // Read live atoms again at dispatch, including for a confirmation already on screen.
   assertFocused(scope)
   const { route, sessionId } = scope
   const params = { session_id: sessionId }
-  if (jobId) params.job_id = jobId
+  if (action === 'history') params.hours = argument
+  else if (argument) params.job_id = argument
   const method = `plugin.switchyard.${action}`
   const data = host.requestProfile
     ? await host.requestProfile(route, method, params)
@@ -105,6 +118,7 @@ const validJob = job => validId(job?.job_id) && typeof job.recipe === 'string' &
 const duplicates = job => Array.isArray(job.possible_duplicates) ? job.possible_duplicates.filter(validId) : []
 const short = id => id.slice(0, 8)
 const measured = n => Number.isFinite(n) && n >= 0
+const percent = n => measured(n) && n <= 100 ? `${+n.toFixed(1)}%` : 'Unknown'
 const seconds = n => measured(n) ? (n > 0 && n < 0.01 ? '<0.01 s' : `${+n.toFixed(2)} s`) : '—'
 const clock = n => measured(n) ? new Date(n * 1000).toLocaleString(undefined, {
   month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit',
@@ -138,6 +152,187 @@ function validQueue({ health, rows, busy, waiting, slot_ceiling, sampled_at_unix
   return health === 'partial' || (busy === running && waiting === rows.length - running)
 }
 
+function Refresh({ query }) {
+  return h(Button, {
+    type: 'button', size: 'sm', variant: 'outline', 'aria-disabled': query.isFetching,
+    onClick: () => { if (!query.isFetching) query.refetch({ cancelRefetch: false }) },
+  }, 'Refresh')
+}
+
+const periods = { '1h': 1, '24h': 24, '7d': 168, '30d': 720 }
+function History({ scope }) {
+  const [period, select] = useState('24h')
+  const hours = periods[period]
+  const query = useQuery({
+    queryKey: [...scope.key, 'history', hours],
+    queryFn: async ({ signal }) => {
+      const data = await request(scope, 'history', hours)
+      signal.throwIfAborted()
+      assertFocused(scope)
+      return data
+    },
+    gcTime: 0, staleTime: 0, networkMode: 'always', retry: false, refetchOnMount: 'always',
+    refetchOnWindowFocus: false, refetchOnReconnect: false, refetchInterval: false,
+  })
+  return h('section', null,
+    h('header', { style: { ...row, marginBottom: 10 } },
+      h('div', null,
+        h('h2', { style: { fontSize: '1rem', fontWeight: 600, margin: 0 } }, 'Queue history'),
+        h('div', { style: muted }, 'All chats in this profile')),
+      h(Refresh, { query })),
+    h(Selector, { name: 'History period', options: Object.keys(periods), selected: period, select }),
+    h(HistoryResult, { query, hours }))
+}
+
+function HistoryResult({ query, hours }) {
+  const data = query.data
+  if (query.isFetching || !query.isFetchedAfterMount) return note('Reading history…')
+  if (query.isError || data.status === 'unavailable')
+    return note('History unavailable. Check that Switchyard is up to date in this profile, then refresh.')
+  if (data.status === 'disabled') return note('History is off by default. To record future reads, set ' +
+    'plugins.entries.switchyard.settings.history_enabled to true in this profile.')
+  if (!validHistory(data, hours)) return note('Invalid history response. Refresh to retry.')
+  if (data.status === 'empty')
+    return note('No recorded reads in this period. Open Shared queue to take a sample, or choose a longer period.')
+  return h(Trends, { data })
+}
+
+const historyMetrics = [
+  { label: 'Tool reads', field: 'tool_reads', scale: 'reads' },
+  { label: 'Dashboard refreshes', field: 'dashboard_reads', scale: 'reads' },
+  { label: 'CPU', field: 'mean_cpu_percent', scale: 'percent', peak: 'max_cpu_percent', samples: 'cpu_samples' },
+  { label: 'GPU · busiest engine', field: 'mean_gpu_percent', scale: 'percent', peak: 'max_gpu_percent', samples: 'gpu_samples' },
+  { label: 'RAM available', field: 'min_available_ram_bytes', scale: 'ram', samples: 'ram_samples' },
+]
+const counts = ['reads', 'tool_reads', 'dashboard_reads', 'sampled_slots', 'cpu_samples', 'gpu_samples', 'ram_samples']
+const whole = n => Number.isSafeInteger(n) && n >= 0
+function validReadings(values, start, end) {
+  if (!values || !counts.every(key => whole(values[key]) && values[key] <= values.reads) ||
+      values.tool_reads + values.dashboard_reads !== values.reads) return false
+  const { oldest_sample_unix_s: oldest, newest_sample_unix_s: newest, sampled_slots: slots } = values
+  if (!values.reads) {
+    if (oldest !== null || newest !== null) return false
+  } else if (!measured(oldest) || !measured(newest) || oldest < start || newest > end || oldest > newest ||
+             !slots || slots > Math.floor(newest / 900) - Math.floor(oldest / 900) + 1) return false
+  return historyMetrics.every(({ samples, field, peak }) => {
+    if (!samples) return true
+    const value = values[field]
+    if (!values[samples]) return value === null && (!peak || values[peak] === null)
+    if (!peak) return whole(value)
+    return measured(value) && value <= 100 && measured(values[peak]) && values[peak] <= 100 &&
+      value <= values[peak] + 0.05 // The mean is rounded to one decimal.
+  })
+}
+
+function validHistory(data, hours) {
+  const { as_of_unix_s: end, slot_seconds: slot, bucket_seconds: width, totals, buckets } = data
+  if (data.hours !== hours || !measured(end) || end < hours * 3600 || !Number.isFinite(new Date(end * 1000).getTime()) ||
+      slot !== 900 || width !== Math.ceil(hours * 3600 / (12 * slot)) * slot ||
+      !Array.isArray(buckets) || buckets.length > 13) return false
+  const start = end - hours * 3600
+  if (!validReadings(totals, start, end)) return false
+  if (data.status === 'empty') return !buckets.length && !totals.reads
+  if (data.status !== 'ok' || !buckets.length) return false
+  let previous = -1
+  for (const b of buckets) {
+    const key = b?.start_unix_s
+    if (!whole(key) || key % width || key <= previous || !b.reads ||
+        !validReadings(b, Math.max(key, start), end) || b.newest_sample_unix_s >= key + width) return false
+    previous = key
+  }
+  return totals.oldest_sample_unix_s === buckets[0].oldest_sample_unix_s &&
+    totals.newest_sample_unix_s === buckets.at(-1).newest_sample_unix_s &&
+    counts.every(key => totals[key] === buckets.reduce((sum, b) => sum + b[key], 0))
+}
+
+const count = (n, unit) => `${n} ${unit}${n === 1 ? '' : 's'}`
+function reading({ field, peak, samples }, values) {
+  if (!samples) return String(values[field])
+  if (!values[samples]) return 'Unknown · 0 samples'
+  const value = peak ? `${percent(values[field])} mean · ${percent(values[peak])} peak` : `${memory(values[field])} low`
+  return `${value} · ${count(values[samples], 'sample')}`
+}
+
+const localTime = new Intl.DateTimeFormat(undefined, {
+  month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', timeZoneName: 'shortOffset',
+})
+function stamp(seconds) {
+  const date = new Date(seconds * 1000)
+  return h('time', { dateTime: date.toISOString() }, localTime.format(date))
+}
+
+// Align in Unix time, not local clock hours (which can repeat). Clip labels to the actual window.
+function intervals({ as_of_unix_s: end, hours, bucket_seconds: width, buckets }) {
+  const start = end - hours * 3600
+  const byStart = new Map(buckets.map(b => [b.start_unix_s, b]))
+  const result = []
+  for (let key = Math.floor(start / width) * width; key < end || (key === end && byStart.has(key)); key += width) {
+    const from = Math.max(key, start), to = Math.min(key + width, end)
+    const partial = from !== key || to !== key + width
+    const label = from === to ? `At ${localTime.format(from * 1000)}`
+      : `${localTime.format(from * 1000)} – ${localTime.format(to * 1000)}${partial ? ' · Partial' : ''}`
+    result.push({ from, to, partial, label, bucket: byStart.get(key) })
+  }
+  return result
+}
+
+function TrendRow({ metric, totals, timeline, scale }) {
+  return h('div', { style: { ...row, gap: 4, marginBottom: 10 } },
+    h('dt', { style: { fontWeight: 600 } }, metric.label),
+    h('dd', { style: { margin: 0, ...(metric.samples ? muted : { fontSize: '1rem', fontWeight: 600 }) } },
+      reading(metric, totals)),
+    h('dd', { 'aria-hidden': true, style: {
+      ...muted, flexBasis: '100%', minWidth: 0, display: 'flex', gap: 3, height: 28, margin: 0,
+    } }, timeline.map(({ from, bucket, label }) => {
+      const value = bucket?.[metric.field]
+      const title = `${label}\n${bucket ? `${metric.label}: ${reading(metric, bucket)}` : 'No reads'}`
+      return h('span', { key: from, title, style: {
+        flex: 1, minWidth: 0, display: 'grid', alignItems: 'end', textAlign: 'center', overflow: 'hidden',
+        borderRadius: 3, background: bucket ? 'var(--ui-bg-tertiary)' : undefined,
+        borderBottom: bucket ? undefined : '1px dashed var(--ui-stroke-secondary)',
+      } }, !bucket ? null : value === null ? '—' : value === 0 ? '0' : h('span', { style: {
+        background: metric.samples ? 'var(--ui-accent)' : 'var(--ui-text-secondary)',
+        height: `${value / scale * 100}%`, minHeight: 1, borderRadius: '3px 3px 0 0',
+      } }))
+    })))
+}
+
+function IntervalValues({ totals, timeline }) {
+  return h('details', { style: { borderTop: rule, marginTop: 10 } },
+    h('summary', { style: { cursor: 'pointer', paddingBlock: 8, fontWeight: 600 } }, 'Interval values'),
+    h('div', null, 'First read: ', stamp(totals.oldest_sample_unix_s)),
+    h('div', { style: { marginBottom: 8 } }, 'Last read: ', stamp(totals.newest_sample_unix_s)),
+    h('ol', { style: { listStyle: 'none', padding: 0, margin: 0 } }, timeline.map(({ from, to, partial, bucket }) =>
+      h('li', { key: from, style: { borderTop: rule, paddingBlock: 8 } },
+        from === to ? h('div', { style: muted }, 'At ', stamp(from))
+          : h('div', { style: muted }, stamp(from), ' – ', stamp(to), partial && ' · Partial'),
+        bucket ? historyMetrics.map(metric => h('div', { key: metric.field }, `${metric.label}: ${reading(metric, bucket)}`))
+          : h('div', { style: muted }, 'No reads')))))
+}
+
+function Trends({ data }) {
+  const { totals, buckets, bucket_seconds: width } = data
+  const timeline = intervals(data)
+  const scales = {
+    reads: Math.max(...buckets.map(b => Math.max(b.tool_reads, b.dashboard_reads))),
+    percent: 100, ram: Math.max(...buckets.map(b => b.min_available_ram_bytes ?? 0)),
+  }
+  const size = width < 3600 ? `${width / 60}m` : `${width / 3600}h`
+  return h('div', null,
+    h('strong', null, `${count(totals.reads, 'read')} · ${count(totals.sampled_slots, 'sampled 15-minute slot')}`),
+    h('div', { style: muted }, `${buckets.length} of ${timeline.length} intervals with reads · ${size} grid · Local time`),
+    h('div', { style: { ...muted, ...row, marginBlock: '6px 10px' } },
+      h('span', null, `From ${clock(timeline[0].from)}`), h('span', null, `To ${clock(data.as_of_unix_s)}`)),
+    h('dl', { style: { margin: 0 } }, historyMetrics.map(metric =>
+      h(TrendRow, { key: metric.field, metric, totals, timeline, scale: scales[metric.scale] }))),
+    h('div', { style: muted },
+      `Bars: 0–${scales.reads} reads`, (totals.cpu_samples + totals.gpu_samples > 0) && ', 0–100% mean',
+      scales.ram > 0 && `, 0–${memory(scales.ram)} low`, '.',
+      h('div', null, 'Blank: no reads · —: unknown · 0: measured zero'),
+      h('div', { style: { marginTop: 6 } }, 'Reads count observations, not jobs. Windows samples are taken on demand. Edge intervals may be partial.')),
+    h(IntervalValues, { totals, timeline }))
+}
+
 function SharedQueue({ scope }) {
   const query = useQuery({
     queryKey: [...scope.key, 'workloads'],
@@ -156,10 +351,7 @@ function SharedQueue({ scope }) {
       h('div', null,
         h('h2', { style: { fontSize: '1rem', fontWeight: 600, margin: 0 } }, 'Windows heavy queue'),
         data && h('div', { style: muted }, `As of ${clock(data.sampled_at_unix_s)}`)),
-      h(Button, {
-        type: 'button', size: 'sm', variant: 'outline', 'aria-disabled': query.isFetching,
-        onClick: () => { if (!query.isFetching) query.refetch({ cancelRefetch: false }) },
-      }, 'Refresh')),
+      h(Refresh, { query })),
     query.isError ? note('Queue unavailable. Check that Switchyard is enabled in this profile, then refresh.')
       : !data ? note('Reading the shared queue…') : h(QueueSnapshot, { data }))
 }
@@ -185,15 +377,14 @@ function Occupancy({ data }) {
 
 function QueueSnapshot({ data }) {
   const available = n => Number.isSafeInteger(n) && n >= 0 ? memory(n) : 'Unknown'
-  const cpu = data.cpu_percent
   const resources = [
-    ['CPU', measured(cpu) && cpu <= 100 ? `${+cpu.toFixed(1)}%` : 'Unknown'],
+    ['CPU', percent(data.cpu_percent)], ['GPU · busiest engine', percent(data.gpu_percent)],
     ['RAM available', available(data.available_ram_bytes)], ['Commit left', available(data.available_commit_bytes)],
   ]
   return h('div', null,
     h('div', { style: { border: rule, borderRadius: 8, padding: 12 } },
       h(Occupancy, { data }),
-      h('dl', { style: { ...row, margin: 0, alignItems: 'start' } },
+      h('dl', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 8, margin: 0 } },
         resources.map(([label, value]) => h('div', { key: label },
           h('dt', { style: muted }, label), h('dd', { style: { margin: 0, fontWeight: 600 } }, value))))),
     h('p', { style: { ...muted, marginBlock: 8 } }, 'Advisory only · Separate from this chat’s Switchyard jobs.'),

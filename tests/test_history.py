@@ -12,6 +12,7 @@ import _winapi
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -632,37 +633,95 @@ class History(unittest.TestCase):
                 self.assertEqual(self.db.read_bytes(), before)
         self.assertEqual(sy.switchyard_history(self.call)["totals"]["reads"], 1)
 
-    def test_concurrent_sessions_and_processes_share_a_bounded_store(self):
-        def session(number):
-            call = local_call(self.data)
-            call.session_id = f"PRIVATE-{number}"
-            for _ in range(10):
-                self.assertEqual(sy.switchyard_overview(call)["busy"], 0)
-
-        def process():
-            subprocess.run(
+    def workloads_child(self, pool, number):
+        child = self.enterContext(
+            subprocess.Popen(
                 [
                     sys.executable,
                     "-B",
                     "-X",
                     "utf8",
                     "-c",
-                    "import sys, switchyard as sy; "
+                    "import json, sys, switchyard as sy; "
                     "from tests.test_history import local_call; "
                     "call = local_call(sys.argv[1]); "
-                    "assert all(sy.switchyard_workloads(call)['busy'] == 0 for _ in range(10))",
+                    "call.session_id = sys.argv[2]; "
+                    "print('ready', flush=True); "
+                    "count = int(input()); "
+                    "print(json.dumps([sy.switchyard_workloads(call) for _ in range(count)]))",
                     str(self.data),
+                    f"PRIVATE-child-{number}",
                 ],
                 cwd=Path(__file__).resolve().parents[1],
-                timeout=20,
-                check=True,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
             )
+        )
+        self.addCleanup(child.kill)
+        # Finish interpreter startup before synchronizing the actual reads.
+        ready = pool.submit(child.stdout.readline)
+        self.assertEqual(ready.result(timeout=20), "ready\n")
+        return child
 
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            futures = [pool.submit(session, n) for n in range(4)]
-            futures.extend(pool.submit(process) for _ in range(2))
+    def check_workloads(self, child, count):
+        output, _ = child.communicate(f"{count}\n", timeout=20)
+        self.assertEqual(child.returncode, 0)
+        replies = json.loads(output)
+        self.assertEqual(len(replies), count)
+        for reply in replies:
+            self.assertEqual((reply["health"], reply["busy"]), ("ok", 0))
+            self.assertEqual(reply["rows"], [])
+
+    def test_concurrent_readers_keep_live_replies_when_history_is_busy(self):
+        sy.switchyard_overview(self.call)
+        before = sy.switchyard_history(self.call)
+        self.assertEqual(before["totals"]["reads"], 1)
+        start = Barrier(6, timeout=20)
+
+        def session(number):
+            call = local_call(self.data)
+            call.session_id = f"PRIVATE-{number}"
+            start.wait()
+            reply = sy.switchyard_overview(call)
+            self.assertEqual((reply["health"], reply["busy"]), ("ok", 0))
+
+        def process(child):
+            start.wait()
+            self.check_workloads(child, 1)
+
+        # Keep a real writer active until all six live reads have returned.
+        pool = self.enterContext(ThreadPoolExecutor(max_workers=6))
+        children = [self.workloads_child(pool, n) for n in range(2)]
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            futures = [pool.submit(process, child) for child in children]
+            futures.extend(pool.submit(session, n) for n in range(4))
             for future in futures:
                 future.result(timeout=25)
+        after = sy.switchyard_history(self.call)
+        self.assertEqual(after["operations"], before["operations"])
+        self.assertEqual(after["totals"], before["totals"])
+        self.assertEqual(sy.switchyard_workloads(self.call)["busy"], 0)
+        recovered = sy.switchyard_history(self.call)
+        self.assertEqual(recovered["operations"]["overview"]["reads"], 1)
+        self.assertEqual(recovered["operations"]["workloads"]["reads"], 1)
+        self.assertEqual(recovered["totals"]["reads"], 2)
+
+    def test_concurrent_sessions_and_processes_share_a_bounded_store(self):
+        sessions = [local_call(self.data) for _ in range(4)]
+        for number, call in enumerate(sessions):
+            call.session_id = f"PRIVATE-{number}"
+        # Exact retention requires uncontended writes. Alternate session rounds
+        # with independent processes, waiting for each writer before the next.
+        pool = self.enterContext(ThreadPoolExecutor(max_workers=1))
+        for number in range(2):
+            child = self.workloads_child(pool, number)
+            for _ in range(5):
+                for call in sessions:
+                    future = pool.submit(sy.switchyard_overview, call)
+                    self.assertEqual(future.result(timeout=20)["busy"], 0)
+            self.check_workloads(child, 10)
         history = sy.switchyard_history(self.call)
         self.assertEqual(history["operations"]["overview"]["reads"], 40)
         self.assertEqual(history["operations"]["workloads"]["reads"], 20)

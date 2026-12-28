@@ -25,6 +25,9 @@ class Hermes(unittest.TestCase):
     def test_observer_in_isolated_home(self):
         self.run_isolated("observe")
 
+    def test_history_rpc_in_isolated_home(self):
+        self.run_isolated("history")
+
     def run_isolated(self, scenario):
         scratch = Path(os.environ["HERMES_HOME"]) / "cache/scratch"
         scratch.mkdir(parents=True, exist_ok=True)
@@ -824,6 +827,71 @@ def exercise_observer(root, call, session, prompts, configure):
     assert not (root / "launched").exists()
 
 
+def exercise_history_panel(call, session, prompts, configure):
+    from unittest.mock import patch
+
+    queue = Path.cwd() / "private-queue"
+    queue.mkdir()
+    os.environ["HEAVY_QUEUE_DIR"] = str(queue)
+    setting = "plugins.entries.switchyard.settings.history_enabled"
+    data = Path(os.environ["HERMES_HOME"]) / "plugin-data/switchyard"
+    store = data / "history.sqlite3"
+
+    def compare(**params):
+        expected = call("history", **params)
+        reply = panel(session, "history", session_id=session, **params)
+        if "as_of_unix_s" in expected:
+            # The two reads have distinct query times, not distinct samples.
+            assert reply["as_of_unix_s"] >= expected["as_of_unix_s"]
+            expected["as_of_unix_s"] = reply["as_of_unix_s"]
+        assert reply == expected, (reply, expected)
+        return reply
+
+    assert panel(session, "history", history_enabled=True) == {"status": "disabled"}
+    assert compare() == {"status": "disabled"}
+    assert not store.exists()
+    configure(setting, "true")
+    assert panel(None, "history", session_id=session) == {"error": "No active session"}
+    invalid = {"error": "Use a whole number of hours from 1 to 720."}
+    for hours in (0, 721):
+        assert compare(hours=hours) == invalid
+    for hours in (None, True, 1.0, "24", [], {}):
+        assert panel(session, "history", hours=hours) == invalid, hours
+    assert not store.exists()
+    empty = compare()
+    assert empty["status"] == "empty" and empty["hours"] == 24
+
+    with patch.object(os, "scandir", wraps=os.scandir) as scans:
+        assert call("overview")["health"] == "ok"
+        assert panel(session, "workloads")["health"] == "ok"
+        root = queue.resolve()
+        scans.assert_any_call(root)
+        scans.reset_mock()
+        for hours in (1, 24, 168, 720):
+            result = compare(hours=hours)
+            assert result["status"] == "ok" and result["hours"] == hours
+            totals = result["totals"]
+            assert (totals["tool_reads"], totals["dashboard_reads"]) == (1, 1)
+        assert not any(args == (root,) for args, _ in scans.call_args_list)
+
+    configure("terminal.backend", "ssh")
+    assert compare() == {"error": "Switchyard requires a local Windows terminal"}
+    configure("terminal.backend", "local")
+    sidecar = data / "history.sqlite3-wal"
+    sidecar.touch(exist_ok=False)
+    try:
+        assert compare() == {
+            "status": "unavailable",
+            "error": "Observation history unavailable.",
+        }
+    finally:
+        sidecar.unlink()
+    assert compare()["totals"] == totals
+    configure(setting, "false")
+    assert compare() == {"status": "disabled"}
+    assert not prompts and not (data / "jobs").exists()
+
+
 def exercise():
     # Never run test-only configuration or approval callbacks in a live profile.
     tmp = Path.cwd()
@@ -913,6 +981,10 @@ def exercise():
 
     if sys.argv[1:] == ["observe"]:
         exercise_observer(root, call, session, prompts, set_config_value)
+        print("integration OK")
+        return
+    if sys.argv[1:] == ["history"]:
+        exercise_history_panel(call, session, prompts, set_config_value)
         print("integration OK")
         return
     if sys.argv[1:] == ["readiness"]:
@@ -1140,5 +1212,6 @@ if __name__ == "__main__" and sys.argv[1:] in (
     ["registry"],
     ["readiness"],
     ["observe"],
+    ["history"],
 ):
     exercise()
