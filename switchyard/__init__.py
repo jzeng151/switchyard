@@ -290,6 +290,20 @@ def switchyard_capacity(call: ToolCall):
 
 
 @plugin.tool
+def switchyard_compare(call: ToolCall):
+    """Compare Windows capacity with the latest imported CachyMain snapshot. Stale or unavailable is not idle. Does not contact the peer or move jobs."""
+    local = _observe(call, "capacity")
+    if "error" in local:
+        return local
+    from . import peer
+
+    result = peer.compare(call.services, local)
+    if call.interrupted or not call.session_id:
+        return {"error": "No active session"}
+    return result
+
+
+@plugin.tool
 def switchyard_wait(call: ToolCall, token: str, timeout_seconds: float = 5):
     """Wait for the switchyard_overview token to change (0–30 seconds). Zero scans once. In-flight reads may overrun; late changes are ignored. No reservation."""
     return _observe(call, "wait", token=token, timeout_seconds=timeout_seconds)

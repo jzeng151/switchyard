@@ -863,6 +863,34 @@ def exercise_observer(root, call, session, prompts, configure):
     empty = panel(session, "workloads")
     assert empty["health"] == "ok" and empty["waiting"] == 0 and not empty["rows"]
     assert not (data / "history.sqlite3").exists()
+    # The comparison uses only this profile's optional summary. No SSH,
+    # ticket changes, remote job handles or persisted peer history.
+    comparison = call("compare")
+    assert comparison["windows"]["health"] == "ok"
+    assert comparison["cachymain"] == {"status": "unavailable"}
+    assert "error" in call("compare", path="PRIVATE")
+    data.mkdir(parents=True, exist_ok=True)
+    peer = data / "cachymain.json"
+    sample = dict(
+        version=1,
+        sampled_at_unix_s=int(time.time()),
+        available_ram_bytes=9_000_000_000,
+        cpu_percent=48.2,
+        logical_cpus=16,
+        heavy_busy=True,
+    )
+    peer.write_text(json.dumps(sample))
+    comparison = call("compare")
+    assert comparison["cachymain"]["status"] == "fresh", comparison
+    assert comparison["cachymain"]["heavy_busy"] is True
+    assert "rows" not in comparison["windows"] and not prompts
+    peer.write_text(json.dumps(dict(sample, sampled_at_unix_s=int(time.time()) - 90)))
+    stale = call("compare")["cachymain"]
+    assert stale["status"] == "stale" and "heavy_busy" not in stale
+    peer.write_text(json.dumps(dict(sample, notes="PRIVATE")))
+    assert call("compare")["cachymain"] == {"status": "unavailable"}
+    peer.unlink()
+    assert not (data / "history.sqlite3").exists()
     configure(setting, "true")
     for args in ({"hours": 0}, {"hours": 721}, {"hours": True}, {"path": "PRIVATE"}):
         assert "error" in call("history", **args), args
@@ -943,7 +971,15 @@ def exercise_observer(root, call, session, prompts, configure):
         assert not (data / "jobs").exists()
         configure("terminal.backend", "ssh")
         assert "error" in panel(session, "workloads")
-        tools = ("overview", "workloads", "blockers", "capacity", "wait", "history")
+        tools = (
+            "overview",
+            "workloads",
+            "blockers",
+            "capacity",
+            "wait",
+            "history",
+            "compare",
+        )
         for tool in tools:
             args = (
                 dict(token=info["token"], timeout_seconds=0) if tool == "wait" else {}
@@ -1070,6 +1106,7 @@ def exercise():
         "switchyard_cancel",
         "switchyard_capacity",
         "switchyard_check",
+        "switchyard_compare",
         "switchyard_duplicates",
         "switchyard_history",
         "switchyard_logs",
