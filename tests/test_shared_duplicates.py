@@ -6,11 +6,13 @@ import msvcrt
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import uuid
+from contextlib import ExitStack
 
 import switchyard as sy
 from switchyard import duplicates, inputs, queue_windows, runner
@@ -363,6 +365,107 @@ class Shared(unittest.TestCase):
         (pending / "owner").unlink()
         self.expect()
 
+    def test_owner_cancel_cannot_clear_unverified_cleanup(self):
+        for marker in ("owner", "live.json"):
+            with self.subTest(marker=marker), ExitStack() as cleanup:
+                job = self.folder / uuid.uuid4().hex
+                job.mkdir()
+                cleanup.callback(shutil.rmtree, job)
+                cleanup.callback(self.source.write_bytes, self.source.read_bytes())
+                runner.publish(job / "session.json", {"session": "here"})
+                runner.authorize(job, self.root, 30, sample=(1000.0, None))
+                if marker == "live.json":
+                    runner.publish(job / marker, {"stdout": "private"})
+                else:
+                    (job / marker).touch()
+                self.expect(limited=True)
+                with patch.object(self.call, "session_id", "visitor"):
+                    self.assertEqual(
+                        sy.switchyard_cancel(self.call, job.name),
+                        {"error": "Unknown job"},
+                    )
+                self.assertFalse((job / "cancel").exists())
+                reply = sy.switchyard_cancel(self.call, job.name)
+                self.assertEqual(reply["state"], "cleanup_unverified")
+                self.assertIsNone(reply["tree_empty"])
+                self.expect(limited=True)
+                with patch.object(self.call, "session_id", "private peer"):
+                    self.expect(this=1, other=0, limited=True)
+                self.source.write_text("# edited\n")
+                self.expect("unknown", other=0, limited=True)
+                runner.publish(
+                    job / "result.json", {"state": "cancelled", "tree_empty": True}
+                )
+                self.expect("no_match_observed", other=0)
+                self.source.write_text("# private source\n")
+                self.expect()
+
+    def test_stopping_job_is_neither_a_match_nor_a_recent_hint(self):
+        self.call.session_id = "private peer"
+        self.assertEqual(
+            sy.switchyard_cancel(self.call, self.job.name)["state"], "stopping"
+        )
+        with patch.object(inputs, "fingerprint", wraps=inputs.fingerprint) as scan:
+            self.expect("unknown", other=0, limited=True)
+            self.assertNotIn("Possible duplicate", self.deny()[0])
+            (self.job / "match.json").unlink()
+            self.expect("unknown", other=0, limited=True)
+            self.assertNotIn("Possible duplicate", self.deny()[0])
+            scan.assert_not_called()
+        with patch.dict(self.settings, timeout_seconds=31):
+            self.expect("no_match_observed", other=0)
+        self.expect("unknown", other=0, limited=True)
+
+    def test_cancel_does_not_keep_an_unclaimed_approval_alive(self):
+        job = self.folder / uuid.uuid4().hex
+        job.mkdir()
+        runner.publish(job / "session.json", {"session": "here"})
+        runner.authorize(job, self.root, 30)
+        issued = runner.read_metadata(job / "grant.json")["issued"]
+        sy.switchyard_cancel(self.call, job.name)
+        with patch("time.time", return_value=issued + 60):
+            self.expect(limited=True)
+            self.assertNotIn(job.name[:8], self.deny()[0])
+        with patch("time.time", return_value=issued + 61):
+            self.expect()
+            (job / "owner").touch()
+            self.expect(limited=True)
+
+    def test_cancel_with_unverified_result_never_requires_reading_logs(self):
+        # Inject a stop and an unexpected failure after the supervisor claims
+        # the job. The real supervisor must still publish the owner's result.
+        package = self.root.parent / "copy"
+        shutil.copytree(
+            Path(runner.__file__).parent,
+            package,
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        (package / "native.py").write_text(
+            "import sys\nfrom pathlib import Path\n"
+            "def job_object():\n"
+            "    (Path(sys.argv[1]) / 'cancel').touch()\n"
+            "    raise RuntimeError('private')\n"
+        )
+        job = self.folder / uuid.uuid4().hex
+        job.mkdir()
+        runner.publish(job / "session.json", {"session": "here"})
+        with patch.object(runner, "__file__", str(package / "runner.py")):
+            runner.authorize(job, self.root, 30)
+            proc = subprocess.run(
+                runner.command(job, self.root, 30), capture_output=True, timeout=15
+            )
+            self.assertEqual(proc.returncode, 125, proc.stderr)
+            result = sy.switchyard_status(self.call, job.name)
+            self.assertEqual(result["state"], "cleanup_unverified")
+            self.assertIsNone(result["tree_empty"])
+            self.assertTrue((job / "cancel").is_file())
+            self.call.session_id = "visitor"
+            with patch.object(queue_windows, "read", wraps=queue_windows.read) as read:
+                self.expect("unknown", other=0, limited=True)
+                self.assertNotIn(
+                    job / "result.json", [args[0] for args, _ in read.call_args_list]
+                )
+
     def test_ambiguous_history_still_limits_the_survey(self):
         job = self.folder / uuid.uuid4().hex
         job.mkdir()
@@ -574,7 +677,7 @@ class Shared(unittest.TestCase):
 
     def test_only_unchanged_bound_owner_and_launch_can_match(self):
         another, _ = self.held("here")
-        (another / "cancel").touch()
+        (another / "result.json").touch()  # Settled control, not a pending stop.
         session = self.job / "session.json"
         record = runner.read_metadata(session)
         grant = self.job / "grant.json"
@@ -650,7 +753,14 @@ class Shared(unittest.TestCase):
                     reply = sy.switchyard_duplicates(self.call, **args)
                     observed.assert_called_once()
                     if change in ("stop", "finish"):
-                        self.assertEqual(reply["status"], "no_match_observed")
+                        self.assertEqual(
+                            reply["status"],
+                            "unknown" if change == "stop" else "no_match_observed",
+                        )
+                        self.assertEqual(reply["limited"], change == "stop")
+                        self.assertEqual(
+                            (reply["this_chat"], reply["other_chats"]), (0, 0)
+                        )
                         flag.unlink()
                     else:
                         self.assertEqual(set(reply), {"error"})
