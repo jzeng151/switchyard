@@ -1,4 +1,4 @@
-# Switchyard · Windows runner 0.5.1+trends.1
+# Switchyard · Windows runner 0.5.2
 
 Run checks in **trusted local worktrees** from one Windows Hermes profile. Each run needs your approval. This development build is not a queue. Run the isolated test below before considering a pilot. It does not install anything into your profile. Do not point it at untrusted code: all recipes execute project code under your Windows account. Job Objects manage lifetime, not security isolation.
 
@@ -73,6 +73,7 @@ To stop collection and queries, use `hermes config set plugins.entries.switchyar
 
 - `switchyard_projects()` lists the mode, project names and allowed recipes. It does not return paths, open worktrees or check dependencies. A listed recipe can still fail its launch checks.
 - `switchyard_check(project="web", recipe="vitest")` checks the selected recipe's local prerequisites without requesting approval or running project code. Use `switchyard_check()` in single-project mode.
+- `switchyard_duplicates(project="web", recipe="vitest")` looks for possible running matches in this profile’s chats. Call it **before** asking for a run. Use `switchyard_duplicates()` in single-project mode.
 - `switchyard_run(project="web", recipe="vitest")` in registry mode, or `switchyard_run()` in single-project mode, requests a finite background terminal process. The receipt identifies the project, recipe, job ID and Hermes process ID. A launch receipt is not success. New requests start separately, not in a queue. Do not resubmit to check progress.
 - `switchyard_status(job_id)` reads execution state, exit code, output completeness, cleanup and input evidence. `starting`, `running` and `stopping` are not final. The 60-second startup window starts at approval, not when you received the prompt. A supervisor that has already lost its lock gets no grace period. `cleanup_unverified` means do not assume success or retry automatically. Inspect the isolated process and activity before intervening. For Python, input samples cover relative names and bytes of Python files under `tests`, not all application code. See the Node scope below.
 - `switchyard_logs(job_id)` reads the last 64 KiB of each stream, decoded as UTF-8 with replacement and passed through Hermes redaction. `stdout_truncated` and `stderr_truncated` on logs and status are separate from pipe EOF (`output_complete`). Redaction cannot guarantee secret removal. Use non-sensitive tests. Raw bounded tails and run metadata stay on disk in the profile's `plugin-data/switchyard/jobs` directory until manually removed. Do not share that folder. Never remove an active job directory.
@@ -106,11 +107,25 @@ If a root exits but leaves workers behind, the pane reports when Switchyard had 
 
 ## Check for duplicate work
 
-If you’re about to start a check that may already be running in this chat, the approval prompt shows **Possible duplicate** and the earlier job’s short ID. Reject the new request to leave the original alone. Approve it to start a separate job with its own logs and cancellation. The launch receipt’s `possible_duplicates` field contains the full matching IDs observed before approval; the other job may have finished while you were deciding.
+Ask “Is anyone already checking the API? Don’t start another run.” In an active local Windows session, use `switchyard_projects()` to find an allowed pair, then `switchyard_duplicates(project="api", recipe="unittest")`. In single-project mode omit both arguments. Unlike `switchyard_check`, this may read the selected project’s sampled inputs. It never prompts, creates a job, reserves a slot or records history.
 
-Matching compares the configured worktree and its directory identity, effective recipe and arguments, time limit, recipe evidence and sampled source fingerprint. It only considers running jobs in this session. The panel compares the runs’ launch snapshots, not the current contents of your editor. A new request checks the sampled files again. For a rapid repeat, **Inputs not compared** means the same recipe was just approved but there is no launch sample yet. The receipt lists those IDs separately in `recent_approvals`, not as sampled matches. Missing evidence or a job launched before this feature can mean **no warning**. Two simultaneous requests can miss each other before launch and still show up as a pair in the panel later.
+```json
+{"project":"api","recipe":"unittest","status":"possible","this_chat":0,"other_chats":1,"limited":false}
+```
 
-The sample does not cover every dependency, environment variable or test input. A match is a reason to look, not evidence that the two runs would have the same result. Switchyard never skips, joins, cancels or reuses a check based on a match.
+Here, one matching **run** was observed in another chat. Consider waiting or asking whether you need a separate check. The counts are jobs, not distinct people or chats. `project` is `null` in single-project mode. No IDs, paths, commands, samples, logs or chat details are shared.
+
+- `possible` requires a running Switchyard job in **this profile**, a held supervisor lease, no stop or result, and a launch sample matching the selected worktree’s current sample. The direct directory identities, effective recipe, arguments, timeout and recipe evidence must also agree. The comparison ignores `heavy.sh` tickets: a busy repository alone says nothing about a recipe or its inputs.
+- `no_match_observed` does **not** mean the run would be unique. `unknown` means no match could be confirmed and the read was incomplete. With `limited: true`, counts cover only confirmed matches, even when the status is `possible`. The shared check examines up to 1,024 job-directory entries and 16 KiB per metadata file. Missing, unreadable, redirected or changing evidence can prevent a comparison. Use direct paths on local fixed drives. Invalid or changed selections may return an error instead of counts.
+- A sample omits some dependencies, environment variables and other inputs. Edits between samples can go unnoticed. Two simultaneous requests can miss each other before launch, and a job may finish while you decide. A match is not proof of identical work or a reusable result.
+
+**At approval**, a match in another chat adds an anonymous **Possible duplicate** warning. Use the full, direct worktree path for shared comparisons. A junction or Windows short (8.3) path may work for a single-project launch without qualifying for `switchyard_duplicates` or a cross-chat warning. A hardlinked source file or Node prerequisite (`package.json`, `node.exe` or the recipe’s CLI) also rules out a shared comparison, but a run can still warn about an unchanged sample in this chat when read policy permits.
+
+For matches in this chat, the receipt lists full job IDs in `possible_duplicates`. For a rapid repeat, **Inputs not compared** and `recent_approvals` identify recent approvals in this chat only, never sampled matches. The prompt shows up to three short IDs per category. The Desktop pane still compares only this chat’s launch snapshots. Only the owner can inspect logs, check status or cancel a job through Switchyard.
+
+Reject the new request to leave the original alone. Approve once to start a separate job. If Hermes doesn’t confirm a launch, **do not retry automatically**. Missing evidence can mean **no warning**. Switchyard never skips, joins, cancels or reuses a check or approval based on a match.
+
+**Try the two-chat example** from this checkout in a Windows Hermes Python environment with a disposable `HERMES_HOME`: `python -B -X utf8 -m unittest -v tests.test_hermes.Hermes.test_shared_duplicates_in_isolated_home`. It uses separate session IDs, a generated Python test project and scripted decisions in a temporary profile. It checks the warning, denial, fresh launch and ownership through registered tools, not a live Desktop approval card.
 
 ## Inspect jobs, the shared queue and history in Hermes Desktop
 
