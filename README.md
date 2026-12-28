@@ -1,4 +1,4 @@
-# Switchyard · Windows runner 0.5.1+resources.1
+# Switchyard · Windows runner 0.5.1+trends.1
 
 Run checks in **trusted local worktrees** from one Windows Hermes profile. Each run needs your approval. This development build is not a queue. Run the isolated test below before considering a pilot. It does not install anything into your profile. Do not point it at untrusted code: all recipes execute project code under your Windows account. Job Objects manage lifetime, not security isolation.
 
@@ -33,7 +33,7 @@ Ask “What’s running, and why might my check be waiting?” These read-only t
 4. `switchyard_capacity()` reports available RAM and commit headroom in bytes, plus `cpu_percent` and `gpu_percent` when Windows can measure them. Capacity calls and **Shared queue** refreshes in the same plugin process share the samplers. Each percentage needs two readings 0.1–30 seconds apart. The first read or a gap over 30 seconds sets a new baseline and returns `null`. A faster repeat (under 0.1 seconds) returns `null` without replacing the baseline. Neither sampler sleeps to get a reading.
 5. `switchyard_wait(token=…, timeout_seconds=5)` returns an overview with `outcome` of `changed` or `timeout` (0–30 seconds). Zero makes one full scan without sleeping. Positive waits check the deadline and interruption between tickets and after each scan. A read already in progress can overrun the budget, but late results are discarded. A timeout keeps your token and the last matching overview from this wait, or `unknown` with `null` counts if no scan finished in time. Allow for per-ticket read time plus up to 400 ms between scans. Brief changes can be missed; elapsed time and resource fluctuations don’t trigger a change. IDs and tokens reset on plugin reload and cannot control jobs.
 
-**What does GPU usage mean?** `gpu_percent` is the busiest observed GPU engine on this PC over the sample interval (0–100%, one decimal place). Switchyard combines processes using the same engine on the same physical GPU and adapter, then takes the highest engine reading. It doesn’t add unrelated engines or attribute usage to a queue job. For example, a video engine at 70% and a rendering engine at 40% give 70%, not 110%. Windows GPU Engine performance counters may be unavailable, and processes starting or stopping between reads can leave gaps or miss brief work. `null` means no reliable reading, not 0%. Counter names, process and adapter IDs aren’t returned or saved. The Shared queue RPC includes `gpu_percent`; the current pane doesn’t display it.
+**What does GPU usage mean?** `gpu_percent` is the busiest observed GPU engine on this PC over the sample interval (0–100%, one decimal place). Switchyard combines processes using the same engine on the same physical GPU and adapter, then takes the highest engine reading. It doesn’t add unrelated engines or attribute usage to a queue job. For example, a video engine at 70% and a rendering engine at 40% give 70%, not 110%. Windows GPU Engine performance counters may be unavailable, and processes starting or stopping between reads can leave gaps or miss brief work. `null` means no reliable reading, not 0%. Counter names, process and adapter IDs aren’t returned or saved. Look for **GPU · busiest engine** in **Shared queue** and **History**.
 
 Only active local Windows sessions can observe. Occupancy is shared across chats, not commands, paths or logs. A registry alias appears only when its configured directory plus `/.git` matches the recorded common Git directory; otherwise `project` is `null`. Alias matching ignores case and slash direction, but conflict checks compare recorded repository strings exactly, like the helper. An alias identifies a repository, not a particular worktree or owner.
 
@@ -45,7 +45,7 @@ The source is `%LOCALAPPDATA%\heavy-queue` or an operator-set `HEAVY_QUEUE_DIR` 
 
 ### What did we observe over time? · optional local history
 
-History is **off by default**. In the intended profile, enable it with `hermes config set plugins.entries.switchyard.settings.history_enabled true`. Only the boolean `true` opts in. Use `switchyard_history()` for the last 24 hours or `switchyard_history(hours=720)` for up to 30 days (whole hours, 1–720). Like the queue views, this tool needs an active local Windows session. It reads only this profile’s aggregates, shared across its chats. There is no history pane, background collector, network request or extra queue scan.
+History is **off by default**. In the intended profile, enable it with `hermes config set plugins.entries.switchyard.settings.history_enabled true`. Only the boolean `true` opts in. Open **History** in Desktop or use `switchyard_history()` for the last 24 hours or `switchyard_history(hours=720)` for up to 30 days (whole hours, 1–720). Both need an active local Windows session and read only this profile’s aggregates, shared across its chats. There is no background collector, external network request or extra queue scan.
 
 Switchyard records a read only if `history_enabled` is `true` both **before the observation starts** and **when it finishes**, just before recording. It doesn’t monitor the setting between those checks. Enabling history during a wait won’t save that wait’s sample. If either check fails, the live view still works.
 
@@ -60,7 +60,10 @@ Each eligible observation contributes one read: `overview`, `workloads`, `blocke
 
 Each enabled access checks local file policy and uses a short SQLite transaction with a 100 ms lock timeout. This adds synchronous local I/O, not a scheduler lock. Writes are best effort: missed reads aren’t replayed, and a storage failure never changes the live view. An in-memory rollback journal avoids on-disk sidecars; a crash mid-write can damage this disposable history. Switchyard won’t delete or replace an unreadable store.
 
-**Upgrading from 0.5.1:** The first enabled history read or write upgrades the database in place. The upgrade, normal 30-day pruning and that access share one transaction. Retained observations keep their values and contribute no GPU samples. If you switch back to 0.5.1, it reports history as `unavailable` and leaves the upgraded file alone. Live observations still work, but those reads won’t be saved. Reinstall `0.5.1+resources.1` in the same profile and reload the plugin to resume with the retained history. Don’t delete the file to fix a version mismatch.
+**Upgrade and rollback:** Update both the profile plugin and its Desktop half, then reload the plugins. Check for **History** in the pane. Upgrading from `0.5.1+resources.1` needs no database change. From `0.5.1`, the first enabled history read or write upgrades the database in place. The upgrade, normal 30-day pruning and that access share one transaction. Retained observations keep their values and contribute no GPU samples.
+
+- Rolling back to `0.5.1+resources.1` keeps the history tool and recording usable. Its earlier pane has no **History** view or live GPU indicator.
+- Rolling back to `0.5.1` leaves the upgraded file alone but reports history as `unavailable`. Live observations still work, but those reads won’t be saved. Reinstall `0.5.1+trends.1` in the same profile and reload to resume with the retained history. Don’t delete the file to fix a version mismatch.
 
 To stop collection and queries, use `hermes config set plugins.entries.switchyard.settings.history_enabled false` in that profile. There is no pruning while disabled or idle; expiry is enforced on the next enabled access. To remove history, stop all Hermes processes using that profile, verify the file is the Switchyard history database and remove **only** `plugin-data/switchyard/history.sqlite3` under its `HERMES_HOME`. Do not remove the neighboring `jobs` directory. Re-enabling after removal starts empty.
 
@@ -109,19 +112,27 @@ Matching compares the configured worktree and its directory identity, effective 
 
 The sample does not cover every dependency, environment variable or test input. A match is a reason to look, not evidence that the two runs would have the same result. Switchyard never skips, joins, cancels or reuses a check based on a match.
 
-## Inspect jobs and the shared queue in Hermes Desktop
+## Inspect jobs, the shared queue and history in Hermes Desktop
 
 Install the package with `desktop/plugin.js` inside `switchyard/` and enable the Python plugin in the same test profile as the chat (see the pilot below). In Desktop, turn on the **Switchyard** Desktop plugin under **Settings → Plugins → Manage plugins → Installed**. Reload Desktop plugins from the command palette if needed.
 
-From a local chat, press **Ctrl+K** and choose **Open Switchyard** to show or restore the pane. On older versions without that command, use **Show right sidebar** and select the **Switchyard** tab if one appears. Look for **This chat** and **Shared queue** at the top of the pane. You don’t need to run a check to see the shared queue.
+From a local chat, press **Ctrl+K** and choose **Open Switchyard** to show or restore the pane. On older versions without that command, use **Show right sidebar** and select the **Switchyard** tab if one appears. Look for **This chat**, **Shared queue** and **History** at the top. You don’t need to run a check to see the shared queue.
 
 ### Shared queue · read-only
 
 Select **Shared queue** for the Windows `heavy.sh` queue across chats, separate from Switchyard runs. **As of** is the observation time. The pane refreshes about every five seconds while this view is open. Use **Refresh** to check again or retry a failed read. Switching chats or profiles returns to **This chat**. Leaving the chat view dismisses any unsubmitted cancellation confirmation.
 
-- The four bars show observed slot use, not permission to start work. CPU, available RAM and remaining commit are Windows measurements, not per-job metrics or the scheduler’s own samples. CPU can be **Unknown** on the first read.
+- The four bars show observed slot use, not permission to start work. CPU, busiest GPU engine, available RAM and remaining commit are Windows measurements, not per-job metrics or the scheduler’s own samples. CPU and GPU can be **Unknown** on the first read.
 - Scroll through **Running** and **Waiting** for elapsed time in that state, a short reference and a configured repository alias or **Anonymous**. Wait reasons are inferred, not a position or an ETA. **Partial view** shows readable tickets without totals or inferred wait reasons. **Occupancy unknown** is not an empty queue.
 - `plugin.switchyard.workloads` uses the gateway’s authorized local session and no client-selected queue or owner. One bounded scan supplies the overview and all observed rows (up to 128), plus a Windows resource sample. It never returns commands, paths, process IDs, chat text or logs. Shared references cannot open logs, transfer ownership, cancel or launch work.
+
+### History · read-only
+
+Select **History** for the last **24h** by default. Choose **1h**, **7d** or **30d** to change the window. The pane calls `plugin.switchyard.history` on entry, a period change or **Refresh** only. It doesn’t poll, record another observation or turn collection on. With history enabled, open **Shared queue** for a few refreshes, then return to **History** to see the samples.
+
+- Compare **Tool reads** with **Dashboard refreshes** on the same scale. These are reads, not jobs. A tool wait counts once, regardless of how long it waited. A burst of dashboard activity can mean someone left **Shared queue** open.
+- Read each chart from left to right. Each column covers the same interval across charts. CPU and GPU bars show sampled means on a 0–100% scale. RAM bars show the lowest available memory per interval, scaled from zero to the largest of those lows. The numbers above each chart summarize the whole window, including sample counts and CPU/GPU peaks. A sampled 15-minute slot can represent just one read, not 15 minutes of sustained load.
+- A blank column has no recorded reads. A dash means the resource wasn’t measured; **0** is an actual zero. Expand **Interval values** for the first and last reads, local times with UTC offsets, partial edges and numeric values without hovering. The first and last columns can cover less time than the others, so don’t compare counts as rates. Use Tab to move focus and Enter or Space to activate a control. The underline marks the selected view or period, not keyboard focus.
 
 ### This chat · default
 

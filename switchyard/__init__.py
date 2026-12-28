@@ -477,6 +477,11 @@ def shared_workloads(ctx, params):
     return _observe(ctx, "dashboard")
 
 
+@plugin.rpc("history")
+def shared_history(ctx, params):
+    return _observe(ctx, "history", hours=params.get("hours", 24))
+
+
 @plugin.rpc("list")
 def list_jobs(ctx, params):
     return panel.page(jobs(ctx.services), ctx.session_id)

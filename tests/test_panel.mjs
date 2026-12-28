@@ -361,7 +361,7 @@ test('shared queue is opt-in, read-only and disarms a pending chat cancellation'
     route: { connectionId: 'local', profile: 'work', mode: 'local', targetProfile: 'work' },
     method: shared, params: { session_id: 'runtime' },
   })
-  assert.deepEqual(ui.getAllByRole('button').map(b => b.textContent), ['This chat', 'Shared queue', 'Refresh'])
+  assert.deepEqual(ui.getAllByRole('button').map(b => b.textContent), ['This chat', 'Shared queue', 'History', 'Refresh'])
   for (const text of [/Windows/, /As of/, /1 of 4/, /1 waiting/i, /36.5%/, /8 GiB/, /16 GiB/,
     /api/, /w-aaaaaaaa/, /1h 2m/, /1m 35s/, /inferred/i, /same repository/i, /advisory/i]) {
     assert.match(ui.container.textContent, text)
@@ -376,11 +376,25 @@ test('shared queue is opt-in, read-only and disarms a pending chat cancellation'
   assert.equal(ui.calls.some(c => c.method.endsWith('.cancel')), false)
 })
 
+test('shared queue shows the busiest GPU engine, including measured zero but not absent or invalid readings', async t => {
+  let result = queue
+  const ui = mount(t, method => method === shared ? result : { jobs: [] })
+  openQueue(ui)
+  await ui.findByText('api')
+  const gpu = () => ui.getByText('GPU · busiest engine').nextElementSibling.textContent
+  assert.equal(gpu(), 'Unknown')
+  for (const [value, expected] of [[0, '0%'], [null, 'Unknown'], [67.2, '67.2%'], [101, 'Unknown']]) {
+    result = { ...queue, gpu_percent: value }
+    fireEvent.click(ui.getByText('Refresh'))
+    await waitFor(() => assert.equal(gpu(), expected))
+  }
+})
+
 test('shared queue distinguishes unknown and partial readings from an idle queue and retries safely', async t => {
-  const idle = { ...queue, rows: [], busy: 0, waiting: 0, free: 4, cpu_percent: 0 }
+  const idle = { ...queue, rows: [], busy: 0, waiting: 0, free: 4, cpu_percent: 0, gpu_percent: 12 }
   let result = {
     ...idle, health: 'unknown', busy: null, waiting: null, free: null, cpu_percent: null,
-    available_ram_bytes: null, available_commit_bytes: null,
+    available_ram_bytes: null, available_commit_bytes: null, gpu_percent: null,
   }
   const ui = mount(t, method => method === shared ? result : { jobs: [] })
   const refresh = next => {
@@ -389,7 +403,7 @@ test('shared queue distinguishes unknown and partial readings from an idle queue
   }
   openQueue(ui)
   assert.equal((await ui.findByText(/occupancy unknown/i)).style.color, 'var(--ui-text-primary)')
-  assert.equal(ui.getAllByText('Unknown').length, 3)
+  assert.equal(ui.getAllByText('Unknown').length, 4)
   assert.doesNotMatch(ui.container.textContent, /empty|idle|0 of 4|0 waiting|null|0%/i)
   refresh({ ...result, health: 'partial', rows: [{ ...queue.rows[1], inferred_blocker: 'unknown' }] })
   assert.equal((await ui.findByText(/partial view/i)).style.color, 'var(--ui-text-primary)')
@@ -442,7 +456,7 @@ test('shared queue rejects malformed snapshots and shows every row of the next s
   assert.equal(ui.getAllByRole('listitem').length, 128)
   assert.equal(ui.getByRole('region', { name: 'Shared queue' }).tabIndex, 0)
   assert.ok(ui.getByText('w-0000007f'))
-  assert.ok(ui.getByText('Unknown'))
+  assert.equal(ui.getAllByText('Unknown').length, 2)
   assert.ok(ui.getByText(/reason unknown/i))
   assert.doesNotMatch(ui.container.textContent, /PRIVATE|101%|older_eligible/)
 })
@@ -554,4 +568,258 @@ test('shared queue polls locally offline without overlapping reads, then stops o
   await ui.findByText(/no jobs/i)
   await new Promise(resolve => setTimeout(resolve, 5200))
   assert.equal(calls.length, 2)
+})
+
+const historyRpc = 'plugin.switchyard.history'
+const openHistory = ui => fireEvent.click(ui.getByRole('button', { name: 'History' }))
+const historyPane = (t, respond) => mount(t, (method, params, route) =>
+  method === historyRpc ? respond(params.hours, route) : { jobs: [] })
+
+test('History uses the local route only on entry, period change or Refresh, with distinct selector focus', async t => {
+  onlineManager.setOnline(false)
+  t.after(() => onlineManager.setOnline(true))
+  const ui = historyPane(t, () => ({ status: 'disabled' }))
+  await ui.findByText(/no jobs/i)
+  assert.deepEqual(ui.calls.map(c => c.method), ['plugin.switchyard.list'])
+  const history = ui.getByRole('button', { name: 'History', pressed: false })
+  // JSDOM caches computed styles across focus moves. Check the matching rule, not pixels.
+  const rules = Array.from(document.styleSheets, sheet => [...sheet.cssRules]).flat()
+  const outline = button => rules.find(rule => button.matches(rule.selectorText))?.style.outline ?? ''
+  const chat = ui.getByRole('button', { name: 'This chat', pressed: true })
+  // Previous tests can leave this shared document in pointer modality.
+  fireEvent.keyDown(document, { key: 'Tab' })
+  chat.focus()
+  assert.match(outline(chat), /2px solid/)
+  history.focus()
+  assert.doesNotMatch(outline(chat), /2px solid/)
+  assert.match(outline(history), /2px solid/)
+  openHistory(ui)
+  await ui.findByText(/history_enabled/)
+  assert.ok(ui.getByRole('region', { name: 'History' }).tabIndex === 0)
+  assert.match(ui.container.textContent, /off by default/i)
+  assert.equal(document.activeElement, history)
+  assert.equal(history.getAttribute('aria-pressed'), 'true')
+  assert.deepEqual(ui.calls.at(-1), {
+    route: { connectionId: 'local', profile: 'work', mode: 'local', targetProfile: 'work' },
+    method: historyRpc, params: { session_id: 'runtime', hours: 24 },
+  })
+  const day = ui.getByRole('button', { name: '24h', pressed: true })
+  fireEvent.keyDown(history, { key: 'Tab' })
+  day.focus()
+  assert.doesNotMatch(outline(history), /2px solid/)
+  assert.match(outline(day), /2px solid/)
+  onlineManager.setOnline(true)
+  window.document.dispatchEvent(new window.Event('visibilitychange'))
+  fireEvent.click(day)
+  for (const name of ['1h', '7d', '30d', 'Refresh']) {
+    fireEvent.click(ui.getByRole('button', { name }))
+    await ui.findByText(/history_enabled/)
+  }
+  assert.deepEqual(ui.calls.slice(1).map(c => [c.method, c.params.hours]),
+    [24, 1, 168, 720, 720].map(hours => [historyRpc, hours]))
+})
+
+const emptyHistory = {
+  status: 'empty', hours: 24, as_of_unix_s: 1800000300, slot_seconds: 900, bucket_seconds: 7200,
+  operations: {}, buckets: [], totals: {
+    reads: 0, tool_reads: 0, dashboard_reads: 0, sampled_slots: 0,
+    oldest_sample_unix_s: null, newest_sample_unix_s: null,
+    cpu_samples: 0, mean_cpu_percent: null, max_cpu_percent: null,
+    gpu_samples: 0, mean_gpu_percent: null, max_gpu_percent: null,
+    ram_samples: 0, min_available_ram_bytes: null,
+  },
+}
+
+test('History distinguishes missing, failed and empty reads and keeps Refresh focus without stealing it', async t => {
+  let reply = { status: 'empty', detail: 'PRIVATE' }
+  const ui = historyPane(t, () => reply)
+  openHistory(ui)
+  await ui.findByText(/invalid history/i)
+  const refresh = ui.getByRole('button', { name: 'Refresh' })
+  refresh.focus()
+  const pending = Promise.withResolvers()
+  reply = pending.promise
+  fireEvent.click(refresh)
+  await ui.findByText(/reading history/i)
+  assert.equal(refresh.disabled, false)
+  assert.equal(refresh.getAttribute('aria-disabled'), 'true')
+  fireEvent.click(refresh)
+  assert.equal(document.activeElement, refresh)
+  assert.equal(ui.calls.filter(c => c.method === historyRpc).length, 2)
+  pending.resolve(emptyHistory)
+  await ui.findByText(/no recorded reads/i)
+  assert.equal(document.activeElement, refresh)
+  assert.doesNotMatch(ui.container.textContent, /idle|PRIVATE|0%|invalid/i)
+  const failed = Promise.withResolvers()
+  reply = failed.promise
+  fireEvent.click(refresh)
+  await ui.findByText(/reading history/i)
+  const day = ui.getByRole('button', { name: '24h' })
+  day.focus()
+  failed.resolve({ status: 'unavailable', error: 'PRIVATE' })
+  await ui.findByText(/history unavailable/i)
+  assert.equal(document.activeElement, day)
+  assert.doesNotMatch(ui.container.textContent, /PRIVATE|no recorded reads/i)
+  reply = emptyHistory
+  fireEvent.click(refresh)
+  await ui.findByText(/no recorded reads/i)
+})
+
+// Two sampled slots in opposite partial intervals. The total CPU mean is weighted by samples.
+const early = {
+  ...emptyHistory.totals, start_unix_s: 1799913600,
+  oldest_sample_unix_s: 1799913900, newest_sample_unix_s: 1799913910,
+  reads: 4, tool_reads: 4, sampled_slots: 1,
+  cpu_samples: 2, mean_cpu_percent: 15, max_cpu_percent: 30,
+  ram_samples: 2, min_available_ram_bytes: 2 ** 33,
+}
+const late = {
+  ...emptyHistory.totals, start_unix_s: 1800000000,
+  oldest_sample_unix_s: 1800000010, newest_sample_unix_s: 1800000300,
+  reads: 2, dashboard_reads: 2, sampled_slots: 1,
+  cpu_samples: 1, mean_cpu_percent: 90, max_cpu_percent: 90,
+  gpu_samples: 2, mean_gpu_percent: 0, max_gpu_percent: 0,
+  ram_samples: 2, min_available_ram_bytes: 2 ** 32,
+}
+const trends = {
+  ...emptyHistory, status: 'ok', buckets: [early, late], detail: 'PRIVATE',
+  operations: { capacity: { reads: 4 }, dashboard: { reads: 2 } },
+  totals: {
+    oldest_sample_unix_s: 1799913900, newest_sample_unix_s: 1800000300,
+    reads: 6, tool_reads: 4, dashboard_reads: 2, sampled_slots: 2,
+    cpu_samples: 3, mean_cpu_percent: 40, max_cpu_percent: 90,
+    gpu_samples: 2, mean_gpu_percent: 0, max_gpu_percent: 0,
+    ram_samples: 4, min_available_ram_bytes: 2 ** 32,
+  },
+}
+
+test('History aligns reads and resource samples across local intervals, gaps and partial edges', async t => {
+  const ui = historyPane(t, () => trends)
+  openHistory(ui)
+  await ui.findByText('Tool reads')
+  const summary = label => ui.getByText(label).closest('div').textContent
+  assert.match(summary('Tool reads'), /Tool reads4/)
+  assert.match(summary('Dashboard refreshes'), /Dashboard refreshes2/)
+  assert.match(summary('CPU'), /40% mean.*90% peak.*3 samples/)
+  assert.match(summary('GPU · busiest engine'), /0% mean.*0% peak.*2 samples/)
+  assert.match(summary('RAM available'), /4 GiB low.*4 samples/)
+  assert.match(ui.container.textContent, /6 reads.*2 sampled 15-minute slots/)
+  assert.match(ui.container.textContent, /2 of 13 intervals.*local/i)
+  assert.doesNotMatch(ui.container.textContent, /PRIVATE|continuous load|job duration/)
+  fireEvent.click(ui.getByText('Interval values'))
+  const items = ui.getAllByRole('listitem')
+  assert.equal(items.length, 13)
+  assert.match(items[0].textContent, /partial.*Tool reads: 4.*Dashboard refreshes: 0.*CPU: 15% mean.*GPU .*Unknown.*8 GiB low/i)
+  assert.match(items[12].textContent, /partial.*Tool reads: 0.*Dashboard refreshes: 2.*GPU .*0% mean/i)
+  for (const item of items.slice(1, 12)) {
+    assert.match(item.textContent, /no reads/i)
+    assert.doesNotMatch(item.textContent, /0%|Unknown/)
+  }
+  const bounds = item => [...item.querySelectorAll('time')].map(time => time.dateTime)
+  assert.deepEqual(bounds(items[0]), ['2027-01-14T08:05:00.000Z', '2027-01-14T10:00:00.000Z'])
+  assert.deepEqual(bounds(items[12]), ['2027-01-15T08:00:00.000Z', '2027-01-15T08:05:00.000Z'])
+  const bars = label => ui.getByText(label).closest('div').querySelectorAll('[title]')
+  const tools = bars('Tool reads'), dashboard = bars('Dashboard refreshes'), gpu = bars('GPU · busiest engine')
+  assert.equal(tools.length, 13)
+  assert.equal(tools[0].firstElementChild.style.height, '100%')
+  assert.equal(dashboard[12].firstElementChild.style.height, '50%')
+  assert.equal(bars('CPU')[0].firstElementChild.style.height, '15%')
+  assert.equal(bars('RAM available')[12].firstElementChild.style.height, '50%')
+  assert.equal(gpu[0].textContent, '—')
+  assert.equal(gpu[1].textContent, '')
+  assert.equal(gpu[12].textContent, '0')
+})
+
+test('History refuses malformed measurements, inconsistent counts and misplaced intervals, then recovers', async t => {
+  let reply = trends
+  const ui = historyPane(t, () => reply)
+  openHistory(ui)
+  for (const bad of [
+    { totals: { ...trends.totals, tool_reads: 'PRIVATE' } },
+    { totals: { ...trends.totals, dashboard_reads: 1, tool_reads: 5 } },
+    { totals: { ...trends.totals, sampled_slots: 0 } },
+    { totals: { ...trends.totals, max_cpu_percent: 101 } },
+    { totals: { ...trends.totals, mean_gpu_percent: null } },
+    { buckets: [null] }, { buckets: [early, early] }, { buckets: Array(14).fill(early) },
+    { buckets: [{ ...early, start_unix_s: early.start_unix_s + 1 }, late] },
+    { buckets: [{ ...early, oldest_sample_unix_s: early.start_unix_s }, late] },
+    { buckets: [early, { ...late, min_available_ram_bytes: -1 }] },
+    { buckets: [early, { ...late, gpu_samples: 0 }] },
+    { hours: 1 }, { as_of_unix_s: 1e30 }, { bucket_seconds: 0 }, { status: 'empty' },
+  ]) {
+    await ui.findByText('Tool reads')
+    reply = { ...trends, ...bad }
+    fireEvent.click(ui.getByText('Refresh'))
+    await ui.findByText(/invalid history/i)
+    assert.doesNotMatch(ui.container.textContent, /PRIVATE|Tool reads|No recorded reads/)
+    reply = trends
+    fireEvent.click(ui.getByText('Refresh'))
+  }
+  await ui.findByText('Tool reads')
+})
+
+test('History shows only the current sample span after delayed period, view and profile changes', async t => {
+  const period = Promise.withResolvers(), view = Promise.withResolvers(), profile = Promise.withResolvers()
+  const replies = [period.promise, { status: 'disabled' }, view.promise, profile.promise, trends]
+  const ui = historyPane(t, () => replies.shift())
+  openHistory(ui)
+  await ui.findByText(/reading history/i)
+  fireEvent.click(ui.getByText('7d'))
+  await ui.findByText(/history_enabled/)
+  fireEvent.click(ui.getByText('24h'))
+  await ui.findByText(/reading history/i)
+  period.resolve(emptyHistory)
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.ok(ui.getByText(/reading history/i))
+  openJobs(ui)
+  await ui.findByText(/no jobs/i)
+  openHistory(ui)
+  await ui.findByText(/reading history/i)
+  view.resolve({ status: 'disabled' })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.ok(ui.getByText(/reading history/i))
+  ui.values.focusedSessionOwner = { connectionId: 'local', profile: 'second' }
+  ui.values.focusedSessionProfile = 'second'
+  ui.update()
+  await ui.findByText(/no jobs/i)
+  openHistory(ui)
+  await ui.findByText('Tool reads')
+  assert.deepEqual(ui.calls.filter(c => c.method === historyRpc).map(c => [c.route.targetProfile, c.params.hours]),
+    [['work', 24], ['work', 168], ['work', 24], ['work', 24], ['second', 24]])
+  profile.reject(new Error('PRIVATE'))
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.doesNotMatch(ui.container.textContent, /PRIVATE|no recorded reads|off by default|unavailable/i)
+  fireEvent.click(ui.getByText('Interval values'))
+  assert.equal(ui.getByText(/first read/i).querySelector('time').dateTime, '2027-01-14T08:05:00.000Z')
+  assert.equal(ui.getByText(/last read/i).querySelector('time').dateTime, '2027-01-15T08:05:00.000Z')
+  assert.match(ui.container.textContent, /not jobs/i)
+})
+
+test('History keeps a single endpoint read without inventing resource values or polling', async t => {
+  const end = 1800000000
+  const totals = {
+    ...emptyHistory.totals, reads: 1, tool_reads: 1, sampled_slots: 1,
+    oldest_sample_unix_s: end, newest_sample_unix_s: end, max_waiting_age_s: 9876,
+  }
+  const ui = historyPane(t, hours => {
+    const width = { 1: 900, 24: 7200, 168: 50400, 720: 216000 }[hours]
+    return {
+      ...emptyHistory, status: 'ok', hours, as_of_unix_s: end, bucket_seconds: width,
+      totals, buckets: [{ ...totals, start_unix_s: end - end % width }], operations: { wait: { reads: 1 } },
+    }
+  })
+  openHistory(ui)
+  for (const [name, size] of [['24h', '2h'], ['7d', '14h'], ['30d', '60h'], ['1h', '15m']]) {
+    if (name !== '24h') fireEvent.click(ui.getByText(name))
+    await ui.findByText(new RegExp(`${size} grid`))
+    assert.equal(ui.getAllByText('Unknown · 0 samples').length, 3)
+    assert.doesNotMatch(ui.container.textContent, /%|NaN|9876|Infinity/)
+  }
+  fireEvent.click(ui.getByText('Interval values'))
+  const rows = ui.getAllByRole('listitem')
+  assert.equal(rows.length, 5)
+  assert.match(rows.at(-1).textContent, /^At .*Tool reads: 1/)
+  assert.equal(rows.at(-1).querySelectorAll('time').length, 1)
+  await new Promise(resolve => setTimeout(resolve, 5200))
+  assert.deepEqual(ui.calls.map(c => c.method), ['plugin.switchyard.list', ...Array(4).fill(historyRpc)])
 })
