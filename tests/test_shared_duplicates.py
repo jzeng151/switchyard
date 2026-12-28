@@ -296,6 +296,73 @@ class Shared(unittest.TestCase):
             with self.subTest(for_run=mode):
                 self.assertEqual(survey(mode), count)
 
+    def test_expired_unclaimed_approval_stops_limiting_the_survey(self):
+        pending = self.folder / uuid.uuid4().hex
+        pending.mkdir()
+        runner.publish(pending / "session.json", {"session": "here"})
+        runner.authorize(pending, self.root, 30)
+        before = {p.name: p.read_bytes() for p in pending.iterdir()}
+        deadline = runner.read_metadata(pending / "grant.json")["issued"] + 60
+        with patch("time.time", return_value=deadline):
+            self.expect(limited=True)
+            self.assertIn(pending.name[:8], self.deny()[0])
+        with patch("time.time", return_value=deadline + 0.001):
+            self.expect()  # A matching peer still counts, even past startup grace.
+            prompt, _ = self.deny()
+            self.assertIn("another chat", prompt)
+            self.assertNotIn(pending.name[:8], prompt)
+            (self.job / "result.json").touch()
+            self.expect("no_match_observed", other=0)
+            self.call.session_id = "elsewhere"
+            self.expect("no_match_observed", other=0)
+        self.assertEqual({p.name: p.read_bytes() for p in pending.iterdir()}, before)
+
+    def test_expiry_does_not_excuse_incomplete_launch_evidence(self):
+        (self.job / "result.json").touch()
+        job = self.folder / uuid.uuid4().hex
+        job.mkdir()
+        runner.publish(job / "session.json", {"session": "private peer"})
+        runner.authorize(job, self.root, 30, sample=(1000.0, None))
+
+        def incomplete():
+            self.expect("unknown", other=0, limited=True)
+
+        for name in ("owner", "live.json", "match.json", "unexpected.tmp"):
+            with self.subTest(marker=name):
+                path = job / name
+                path.touch()
+                incomplete()
+                path.unlink()
+                self.expect("no_match_observed", other=0)
+        for name in ("owner", "live.json", "match.json", "grant.json", "session.json"):
+            with (
+                self.subTest(denied=name),
+                patch.object(self.policy, "check_read", lambda p: p == job / name),
+            ):
+                incomplete()
+        grant = runner.read_metadata(job / "grant.json")
+        for issued in (False, 0, -1, "1000", None, 10**20):
+            with self.subTest(issued=issued):
+                runner.publish(job / "grant.json", dict(grant, issued=issued))
+                incomplete()
+        runner.publish(job / "grant.json", grant)
+        self.expect("no_match_observed", other=0)
+
+    def test_expired_record_changed_during_observation_stays_uncertain(self):
+        pending = self.folder / uuid.uuid4().hex
+        pending.mkdir()
+        runner.publish(pending / "session.json", {"session": "here"})
+        runner.authorize(pending, self.root, 30, sample=(1000.0, None))
+
+        def claim_during_read(path):
+            if path == pending / "live.json":
+                (pending / "owner").touch()
+
+        with patch.object(self.policy, "check_read", claim_during_read):
+            self.expect(limited=True)
+        (pending / "owner").unlink()
+        self.expect()
+
     def test_ambiguous_history_still_limits_the_survey(self):
         job = self.folder / uuid.uuid4().hex
         job.mkdir()

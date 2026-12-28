@@ -10,6 +10,7 @@ from pathlib import Path
 
 
 RECIPES = ("unittest", "npm-test", "npm-build", "vitest", "playwright")
+GRANT_LIFETIME_SECONDS = 60
 
 
 def recipe():
@@ -226,7 +227,9 @@ def grant_is_current(grant):
 
     issued = grant.get("issued") if isinstance(grant, dict) else None
     now = time.time()
-    return type(issued) in (float, int) and now - 60 <= issued <= now
+    return (
+        type(issued) in (float, int) and now - GRANT_LIFETIME_SECONDS <= issued <= now
+    )
 
 
 def status(job):

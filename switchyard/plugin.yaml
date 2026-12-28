@@ -1,5 +1,5 @@
 name: switchyard
-version: 0.5.2
+version: 0.5.3
 description: Observe the shared Windows queue with optional anonymous history, check readiness and possible duplicates, run approved checks and inspect this chat’s jobs and logs in Desktop.
 author: Switchyard contributors
 kind: standalone
