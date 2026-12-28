@@ -167,20 +167,27 @@ class _Jobs:
             or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
         ):
             raise ValueError
-        if self._regular_exists(job / "result.json") or self._regular_exists(
-            job / "cancel"
-        ):
+        if self.settled(job, self._regular_exists):
             return True
+        # Validate even a lone stop marker, but never take it as a result.
+        self._regular_exists(job / "cancel")
         # A missing grant alone could be damaged launch evidence.
         return not any(
             self._regular_exists(job / name)
-            for name in ("grant.json", "owner", "match.json")
+            for name in ("grant.json", "owner", "match.json", "live.json")
         )
 
     def present(self, path):
         exists = self._regular_exists(path)
         self.check(path)
         return exists
+
+    @staticmethod
+    def settled(job, exists):
+        # Result files contain private output. Only inspect marker metadata.
+        return exists(job / "result.json") and not (
+            exists(job / "cancel") and exists(job / "cleanup_unverified")
+        )
 
     def read(self, path):
         self.check(path)
@@ -203,7 +210,7 @@ class _Jobs:
             raise ValueError
         return tuple((s.st_dev, s.st_ino, s.st_mtime_ns) for s in files)
 
-    def verify_unclaimed(self, job, directory_id, owner, grant):
+    def verify_unclaimed(self, job, directory_id, owner, grant, *, stopping):
         # The supervisor creates owner before launch and never removes it.
         # Expiry alone says nothing about a job that already started.
         if self.present(job / "owner") or self.present(job / "live.json"):
@@ -214,20 +221,25 @@ class _Jobs:
             or self.windows.directory(job) != directory_id
         ):
             raise ValueError
-        # Require exactly the two pre-launch files, without walking an
-        # unbounded directory or opening any unexpected file.
+        # Stop can also target an approval that never launched.
+        expected = {"grant.json", "session.json"}
+        if stopping:
+            expected.add("cancel")
         with os.scandir(job) as entries:
-            names = sorted(entry.name for entry in islice(entries, 3))
-        if names != ["grant.json", "session.json"]:
+            names = {entry.name for entry in islice(entries, len(expected) + 1)}
+        if names != expected:
             raise ValueError
 
     def inspect(self, job, selected, *, recent_for=None, owner_only=None):
         directory_id = self.windows.directory(job)
         self.check(job)
-        if self.present(job / "result.json") or self.present(job / "cancel"):
+        if self.settled(job, self.present):
             return None
         if not self.present(job / "grant.json"):
-            if self.present(job / "owner") or self.present(job / "match.json"):
+            if any(
+                self.present(job / name)
+                for name in ("owner", "match.json", "live.json")
+            ):
                 raise ValueError
             return None  # Submitted but never approved.
         owner = self.read(job / "session.json")
@@ -263,10 +275,15 @@ class _Jobs:
             )
         ):
             raise ValueError
-        if not self.present(job / "match.json"):
-            if grant["issued"] < now - runner.GRANT_LIFETIME_SECONDS:
-                self.verify_unclaimed(job, directory_id, owner, grant)
-                return None
+        stopping = self.present(job / "cancel")
+        sampled = self.present(job / "match.json")
+        if not sampled and grant["issued"] < now - runner.GRANT_LIFETIME_SECONDS:
+            self.verify_unclaimed(job, directory_id, owner, grant, stopping=stopping)
+            return None
+        # A stop request suppresses matches and recent hints, not uncertainty.
+        if stopping:
+            raise ValueError
+        if not sampled:
             # A fresh approval is a separate, unsampled hint for its owner only.
             if (
                 session == recent_for
@@ -289,8 +306,10 @@ class _Jobs:
             or self.windows.directory(job) != directory_id
         ):
             raise ValueError
-        if self.present(job / "cancel") or self.present(job / "result.json"):
+        if self.settled(job, self.present):
             return None
+        if self.present(job / "cancel"):
+            raise ValueError
         observed = directory_id, self.stamps(job)
         return _Seen(session, sample, marker["binding"], observed)
 

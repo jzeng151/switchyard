@@ -312,6 +312,11 @@ def main():
         msvcrt.locking(owner.fileno(), msvcrt.LK_NBLCK, 1)
         result = run_check(job, root, timeout, name, grant)
         result["recipe"] = name
+        # A stop can race publication. Flag uncertain cleanup first, without
+        # exposing the owner's result or delaying it if the marker fails.
+        if result["state"] == "cleanup_unverified":
+            with suppress(OSError):
+                (job / "cleanup_unverified").touch(exist_ok=False)
         runner.publish(job / "result.json", result)
     print(
         "Switchyard",
