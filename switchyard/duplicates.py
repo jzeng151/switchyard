@@ -6,6 +6,7 @@ import os
 import re
 import stat
 import time
+from itertools import islice
 from typing import NamedTuple
 from pathlib import Path
 
@@ -202,6 +203,24 @@ class _Jobs:
             raise ValueError
         return tuple((s.st_dev, s.st_ino, s.st_mtime_ns) for s in files)
 
+    def verify_unclaimed(self, job, directory_id, owner, grant):
+        # The supervisor creates owner before launch and never removes it.
+        # Expiry alone says nothing about a job that already started.
+        if self.present(job / "owner") or self.present(job / "live.json"):
+            raise ValueError
+        if (
+            self.read(job / "session.json") != owner
+            or self.read(job / "grant.json") != grant
+            or self.windows.directory(job) != directory_id
+        ):
+            raise ValueError
+        # Require exactly the two pre-launch files, without walking an
+        # unbounded directory or opening any unexpected file.
+        with os.scandir(job) as entries:
+            names = sorted(entry.name for entry in islice(entries, 3))
+        if names != ["grant.json", "session.json"]:
+            raise ValueError
+
     def inspect(self, job, selected, *, recent_for=None, owner_only=None):
         directory_id = self.windows.directory(job)
         self.check(job)
@@ -226,9 +245,10 @@ class _Jobs:
             return None
         # The grant can legitimately be older than the startup grace period.
         approved = grant["approval_fingerprint"]
+        now = time.time()
         if (
             type(grant["issued"]) not in (float, int)
-            or not 0 < grant["issued"] <= time.time()
+            or not 0 < grant["issued"] <= now
             or (approved is not None and not re.fullmatch("[0-9a-f]{64}", approved))
         ):
             raise ValueError
@@ -244,6 +264,9 @@ class _Jobs:
         ):
             raise ValueError
         if not self.present(job / "match.json"):
+            if grant["issued"] < now - runner.GRANT_LIFETIME_SECONDS:
+                self.verify_unclaimed(job, directory_id, owner, grant)
+                return None
             # A fresh approval is a separate, unsampled hint for its owner only.
             if (
                 session == recent_for
