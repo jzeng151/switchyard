@@ -22,6 +22,9 @@ class Hermes(unittest.TestCase):
     def test_readiness_in_isolated_home(self):
         self.run_isolated("readiness")
 
+    def test_shared_duplicates_in_isolated_home(self):
+        self.run_isolated("duplicates")
+
     def test_observer_in_isolated_home(self):
         self.run_isolated("observe")
 
@@ -60,6 +63,10 @@ class Hermes(unittest.TestCase):
                 folder = Path(wd) / k
                 folder.mkdir()
                 env[k] = str(folder)
+            if scenario == "duplicates":
+                queue = Path(wd) / "queue"
+                queue.mkdir()
+                env["HEAVY_QUEUE_DIR"] = str(queue)
             env.update(
                 HERMES_DISABLE_LAZY_INSTALLS="1",
                 PYTHONUTF8="1",
@@ -94,6 +101,7 @@ class Hermes(unittest.TestCase):
                             "kill result",
                             "desktop-stop result",
                             "panel:",
+                            "duplicates:",
                             "npm:",
                             "nonlocal",
                             "integration OK",
@@ -252,6 +260,131 @@ def exercise_duplicates(root, source, call, session, prompts, wait_for, status):
         gate.touch(exist_ok=True)
         for launch in created:
             process_registry.wait(launch["process"], timeout=8)
+
+
+def exercise_shared_duplicates(root, source, call, session, prompts, configure):
+    from terminal_backends.process_registry import process_registry
+    from tools.terminal_tool import set_approval_callback
+
+    peer = "second-private-chat"
+    jobs = Path(os.environ["HERMES_HOME"]) / "plugin-data/switchyard/jobs"
+    empty = dict(
+        project=None,
+        recipe="unittest",
+        status="no_match_observed",
+        this_chat=0,
+        other_chats=0,
+        limited=False,
+    )
+    assert call("duplicates") == empty
+    selection = dict(project="api", recipe="unittest")
+    assert call("duplicates", **selection).get("error")
+    configure(
+        "plugins.entries.switchyard.settings.projects",
+        json.dumps([dict(name="api", path=root.as_posix(), recipes=["unittest"])]),
+    )
+    for bad in ({}, {"project": "api"}, dict(selection, project="private")):
+        assert call("duplicates", **bad).get("error")
+    empty.update(selection)
+    assert call("duplicates", **selection) == empty
+    assert not jobs.exists() and not prompts and not (root / "launched").exists()
+
+    source.write_text(
+        "import os, time, unittest\nfrom pathlib import Path\n"
+        "class Held(unittest.TestCase):\n def test_check(self):\n"
+        "  Path(f'{os.getpid()}.ready').touch()\n"
+        "  print('private output', flush=True)\n"
+        "  until = time.monotonic() + 60\n"
+        "  while not Path('release').exists():\n"
+        "   assert time.monotonic() < until\n   time.sleep(.03)\n"
+    )
+    decision = "once"
+
+    def answer(command, desc, **kwargs):
+        prompts.append(desc)
+        return decision
+
+    set_approval_callback(answer)
+    launched = []
+
+    def start(chat):
+        reply = call("run", chat=chat, **selection)
+        assert "process" in reply, reply
+        launched.append((chat, reply))
+        until = time.monotonic() + 10
+        while len(list(root.glob("*.ready"))) != len(launched):
+            assert time.monotonic() < until, reply
+            time.sleep(0.03)
+        return reply
+
+    try:
+        first = start(session)
+        job = first["job_id"]
+        assert len(prompts) == 1 and "Possible duplicate" not in prompts[-1]
+        possible = dict(empty, status="possible")
+        foreign = dict(possible, other_chats=1)
+        local = dict(possible, this_chat=1)
+        assert call("duplicates", chat=peer, **selection) == foreign
+        assert call("duplicates", chat=session, **selection) == local
+        assert len(prompts) == 1 and list(jobs.iterdir()) == [jobs / job]
+        for op in ("status", "logs", "cancel"):
+            assert call(op, chat=peer, job_id=job) == {"error": "Unknown job"}
+        assert not panel(peer, "list")["jobs"]
+        assert call("status", chat=session, job_id=job)["state"] == "running"
+
+        def private(reply):
+            assert "Possible duplicate" in prompts[-1] and "another chat" in prompts[-1]
+            for secret in (job[:8], first["process"], session, "private output"):
+                assert secret not in str((prompts[-1], reply))
+
+        decision = "deny"
+        denied = call("run", chat=peer, **selection)
+        assert "error" in denied and len(prompts) == 2
+        private(denied)
+        assert list(jobs.glob("*/grant.json")) == [jobs / job / "grant.json"]
+        assert not panel(peer, "list")["jobs"] and len(list(root.glob("*.ready"))) == 1
+        assert call("duplicates", chat=peer, **selection) == foreign
+        decision = "once"
+        second = start(peer)
+        assert len(prompts) == 3 and job != second["job_id"]
+        private(second)
+        assert not second["possible_duplicates"] and not second["recent_approvals"]
+        assert call("duplicates", chat=peer, **selection) == dict(
+            possible, this_chat=1, other_chats=1
+        )
+        for chat, reply in launched:
+            (row,) = panel(chat, "list")["jobs"]
+            assert row["job_id"] == reply["job_id"] and row["possible_duplicates"] == []
+
+        decision = "deny"
+        denied = call("run", chat=peer, **selection)
+        assert "error" in denied and len(prompts) == 4
+        private(denied)
+        assert "Do NOT retry" in denied["detail"] and len(denied["detail"]) <= 500
+        assert second["job_id"][:8] in prompts[-1] and "in this chat" in prompts[-1]
+        assert len(list(jobs.glob("*/grant.json"))) == 2
+
+        # The legacy launch sample covers this source; shared comparisons must not.
+        link = root / "outside-tests.py"
+        link.hardlink_to(source)
+        assert call("duplicates", chat=peer, **selection) == dict(
+            empty, status="unknown", limited=True
+        )
+        decision = "once"
+        third = start(peer)
+        assert "another chat" not in prompts[-1] and second["job_id"][:8] in prompts[-1]
+        assert third["possible_duplicates"] == [second["job_id"]]
+        link.unlink()
+    finally:
+        (root / "release").touch()
+        for _, reply in launched:
+            event = process_registry.wait(reply["process"], timeout=10)
+            assert event["exit_code"] == 0, event
+    for chat, reply in launched:
+        info = call("status", chat=chat, job_id=reply["job_id"])
+        assert info["state"] == "succeeded" and info["tree_empty"]
+        assert call("duplicates", chat=chat, **selection) == empty
+    print("duplicates: anonymous warning, denial, fresh run, ownership OK", flush=True)
 
 
 def exercise_npm(root, call, prompts, status, configure):
@@ -937,6 +1070,7 @@ def exercise():
         "switchyard_cancel",
         "switchyard_capacity",
         "switchyard_check",
+        "switchyard_duplicates",
         "switchyard_history",
         "switchyard_logs",
         "switchyard_overview",
@@ -948,11 +1082,15 @@ def exercise():
     ], sy
     session = "switchyard-local-check"
 
-    def call(op, **args):
+    def call(op, *, chat=None, **args):
+        if chat is not None:
+            set_session_vars(
+                platform="cli", session_key="route-" + chat, session_id=chat
+            )
         raw = handle_function_call(
             "switchyard_" + op,
             args,
-            session_id=session,
+            session_id=chat if chat is not None else session,
             task_id="sy-profile-test",
             tool_call_id=os.urandom(6).hex(),
             enabled_tools=sy + ["terminal", "process_manage"],
@@ -979,6 +1117,12 @@ def exercise():
                 raise AssertionError(str(a)[:500])
             time.sleep(0.08)
 
+    if sys.argv[1:] == ["duplicates"]:
+        exercise_shared_duplicates(
+            root, source, call, session, prompts, set_config_value
+        )
+        print("integration OK")
+        return
     if sys.argv[1:] == ["observe"]:
         exercise_observer(root, call, session, prompts, set_config_value)
         print("integration OK")
@@ -1209,6 +1353,7 @@ def exercise():
 
 if __name__ == "__main__" and sys.argv[1:] in (
     ["fixture"],
+    ["duplicates"],
     ["registry"],
     ["readiness"],
     ["observe"],

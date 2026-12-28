@@ -26,6 +26,9 @@ _open = api(
 _final_path = api(
     "GetFinalPathNameByHandleW", w.DWORD, w.HANDLE, w.LPWSTR, w.DWORD, w.DWORD
 )
+_read_file = api(
+    "ReadFile", w.BOOL, w.HANDLE, w.LPVOID, w.DWORD, c.POINTER(w.DWORD), w.LPVOID
+)
 _drive_type = api("GetDriveTypeW", w.UINT, w.LPCWSTR)
 _process = api("OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
 _times = api("GetProcessTimes", w.BOOL, w.HANDLE, *[c.POINTER(c.c_uint64)] * 4)
@@ -131,7 +134,7 @@ def regular(info):
     )
 
 
-def read(path):
+def _open_reader(path):
     # GENERIC_READ, share READ | WRITE | DELETE, OPEN_EXISTING, OPEN_REPARSE_POINT.
     # Ordinary Python open prevents the helper from deleting a finished ticket.
     handle = _open(str(path), 0x80000000, 7, None, 3, 0x00200000, None)
@@ -143,10 +146,43 @@ def read(path):
             raise OSError
         if os.path.normcase(name.value) != os.path.normcase("\\\\?\\" + str(path)):
             raise ValueError
-        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
     except BaseException:
         close(handle)
         raise
+
+
+def lease_held(path):
+    """Observe the supervisor's first-byte lock without ever claiming it."""
+    before = path.lstat()
+    if not regular(before) or before.st_size:
+        raise ValueError
+    fd = _open_reader(path)
+    try:
+        info = os.fstat(fd)
+        if not regular(info) or info.st_size or not os.path.samestat(info, before):
+            raise ValueError
+        # On an empty owner file the read reaches EOF unless byte zero is locked.
+        handle = msvcrt.get_osfhandle(fd)
+        byte, count = c.c_char(), w.DWORD()
+        ok = _read_file(handle, c.byref(byte), 1, c.byref(count), None)
+        if not ok and c.get_last_error() != 33:  # ERROR_LOCK_VIOLATION
+            raise OSError
+    finally:
+        os.close(fd)
+    after = path.lstat()
+    if (
+        count.value
+        or not regular(after)
+        or after.st_size
+        or not os.path.samestat(info, after)
+    ):
+        raise ValueError
+    return not ok
+
+
+def read(path):
+    fd = _open_reader(path)
     try:
         info = os.fstat(fd)
         if not regular(info):

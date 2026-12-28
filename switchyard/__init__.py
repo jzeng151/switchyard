@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,7 +25,7 @@ def require_local(services):
         raise ValueError("Switchyard requires a local Windows terminal")
 
 
-def resolve_project(services, project, recipe):
+def resolve_project(services, project, recipe, *, advisory=False):
     require_local(services)
     path, name = registry.select(services.settings, project, recipe)
     try:
@@ -33,7 +34,7 @@ def resolve_project(services, project, recipe):
         raise ValueError(
             "Cannot open the project directory. Check the configured path and access permissions."
         ) from exc
-    if project is not None and root != path:
+    if (project is not None or advisory) and root != path:
         raise ValueError("Choose a direct worktree path, not a redirected directory")
     if root.drive.startswith("\\\\"):
         raise ValueError("Expected a local project")
@@ -55,11 +56,10 @@ def resolve_project(services, project, recipe):
     if type(seconds) is not int or not 1 <= seconds <= 3600:
         raise ValueError(timeout_error)
     identity = runner.worktree_identity(root, name)
-    plan = runner.resolve(
-        root,
-        name,
-        services.settings.get("node_executable", ""),
-    )
+    executable = services.settings.get("node_executable", "")
+    if advisory:
+        duplicates.check_recipe_reads(root, name, executable, services.policy)
+    plan = runner.resolve(root, name, executable)
     if plan.preview and services.redaction.redact(plan.preview) != plan.preview:
         raise ValueError(
             "Remove sensitive values from npm scripts before requesting approval."
@@ -77,6 +77,7 @@ class Launch:
     identity: list
     hints: duplicates.Hints
     project: str | None
+    warn_other_chat: Callable | None = None
     approved_sample: tuple[float, str | None] | None = None
 
     def current(self, services):
@@ -112,6 +113,11 @@ def check(ctx, event):
         f"run {shlex.join(launch.plan.argv)} in {launch.root} "
         f"(executes project code; {launch.seconds}s). One run only."
     )
+    if launch.warn_other_chat and launch.warn_other_chat(ctx.services):
+        reason = (
+            "Possible duplicate: another chat was running this recipe with matching "
+            "sampled inputs. Approving starts a separate run.\n" + reason
+        )
     if launch.hints.recent:
         prior = ", ".join(j[:8] for j in launch.hints.recent[:3])
         reason = (
@@ -311,11 +317,11 @@ def switchyard_projects(call: ToolCall):
     }
 
 
-def preflight(call, project, recipe):
+def preflight(call, project, recipe, *, advisory=False):
     if not call.session_id or call.interrupted:
         raise ValueError("No active session")
     try:
-        return resolve_project(call.services, project, recipe)
+        return resolve_project(call.services, project, recipe, advisory=advisory)
     except (OSError, RuntimeError, TypeError, UnicodeError) as exc:
         # Raw filesystem and decoding errors can include private paths or data.
         raise ValueError(
@@ -336,26 +342,99 @@ def switchyard_check(
 
 
 @plugin.tool
+def switchyard_duplicates(
+    call: ToolCall, project: str | None = None, recipe: str | None = None
+):
+    """Before requesting a run, count possible running matches across chats in this profile. Use both names from switchyard_projects or neither in single-project mode. Read-only; no match does not prove uniqueness."""
+    try:
+        session = call.session_id
+        if not isinstance(session, str) or not session.strip() or call.interrupted:
+            return {"error": "No active session"}
+        selected = preflight(call, project, recipe, advisory=True)
+        folder = jobs(call.services)
+        view = duplicates.survey(folder, session, selected, call.services.policy)
+        if (
+            preflight(call, project, recipe, advisory=True) != selected
+            or jobs(call.services) != folder
+            or call.session_id != session
+            or call.interrupted
+        ):
+            return {"error": "Selection changed; check again."}
+    except Exception:
+        return {
+            "error": "Cannot check this selection. Verify it with switchyard_check."
+        }
+    status = "unknown" if view.limited else "no_match_observed"
+    if view.hints.matches or view.other_chats:
+        status = "possible"
+    return {
+        "project": project,
+        "recipe": selected[2].name,
+        "status": status,
+        "this_chat": len(view.hints.matches),
+        "other_chats": view.other_chats,
+        "limited": view.limited,
+    }
+
+
+@plugin.tool
 def switchyard_run(
     call: ToolCall, project: str | None = None, recipe: str | None = None
 ):
     """Request one approved Windows check. Supply both name and recipe from switchyard_projects in registry mode; omit both in single-project mode."""
     try:
-        root, seconds, plan, identity = preflight(call, project, recipe)
+        selected = preflight(call, project, recipe)
     except ValueError as exc:
         return {"error": str(exc)}
+    root, seconds, plan, identity = selected
+    session = call.session_id
     folder = jobs(call.services)
-    hints = duplicates.find(folder, call.session_id, root, seconds, plan, identity)
+
+    def shareable(services):
+        # A legacy single-project launch may resolve an alias. Sharing may not.
+        # The hook supplies current settings; only the tool call knows about Stop.
+        try:
+            return (
+                isinstance(session, str)
+                and bool(session.strip())
+                and resolve_project(services, project, recipe, advisory=True)
+                == selected
+                and jobs(services) == folder == jobs(call.services)
+                and call.session_id == session
+                and not call.interrupted
+            )
+        except Exception:
+            return False  # A failed comparison must not block a valid launch.
+
+    advisory = duplicates.survey(
+        folder,
+        session,
+        selected,
+        call.services.policy,
+        for_run=True,
+        include_others=shareable(call.services),
+    )
+    hints = advisory.hints
     job = folder / uuid.uuid4().hex
     job.mkdir(parents=True)
     labels = {"project": project, "recipe": plan.name}
     runner.publish(
         job / "session.json",
-        {"session": call.session_id, "key": call.session.key, **labels},
+        {"session": session, "key": call.session.key, **labels},
     )
     argv = runner.command(job, root, seconds, plan)
     command = shlex.join([part.replace("\\", "/") for part in argv])
-    launch = Launch(job, call.session_id, root, seconds, plan, identity, hints, project)
+    launch = Launch(
+        job,
+        session,
+        root,
+        seconds,
+        plan,
+        identity,
+        hints,
+        project,
+        warn_other_chat=shareable if advisory.other_chats else None,
+    )
     with _lock:
         _pending[command] = launch
     try:
@@ -380,7 +459,12 @@ def switchyard_run(
             refusal = record_refusal(launch, argv)
             if refusal:
                 return {**labels, **refusal}
-        return {"error": "Hermes did not confirm launch", "detail": str(reply)[:500]}
+        detail = str(reply)
+        if len(detail) > 500:
+            # A long approval preview can push Hermes' stop instruction off the end.
+            suffix = "... Do NOT retry automatically."
+            detail = detail[: 500 - len(suffix)] + suffix
+        return {"error": "Hermes did not confirm launch", "detail": detail}
     if not (job / "grant.json").exists():
         return {
             "error": "No matching approval for the current project; no test authorized"
