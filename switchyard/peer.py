@@ -108,5 +108,5 @@ def compare(services, local):
     return {
         "windows": {**summary, "logical_cpus": os.cpu_count()},
         "cachymain": snapshot(services),
-        "advisory": "Separate observations, not a reservation or permission to run.",
+        "advisory": "Separate observations, not a reservation or permission to run. Windows queue counts exclude direct work.",
     }

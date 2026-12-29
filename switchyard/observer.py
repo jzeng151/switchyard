@@ -273,7 +273,7 @@ def _overview(health, token, now, tickets):
         "busy": busy if health == "ok" else None,
         "free": max(0, SLOTS - busy) if health == "ok" else None,
         "waiting": len(tickets) - busy if health == "ok" else None,
-        "advisory": "Observed occupancy only; not permission or a reservation.",
+        "advisory": "Legacy queue tickets only. Direct work is invisible; free slots do not mean an idle machine or permission to run.",
     }
 
 

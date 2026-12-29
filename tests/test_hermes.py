@@ -31,6 +31,9 @@ class Hermes(unittest.TestCase):
     def test_history_rpc_in_isolated_home(self):
         self.run_isolated("history")
 
+    def test_timing_estimate_in_isolated_home(self):
+        self.run_isolated("estimate")
+
     def run_isolated(self, scenario):
         scratch = Path(os.environ["HERMES_HOME"]) / "cache/scratch"
         scratch.mkdir(parents=True, exist_ok=True)
@@ -102,6 +105,7 @@ class Hermes(unittest.TestCase):
                             "desktop-stop result",
                             "panel:",
                             "duplicates:",
+                            "estimate:",
                             "npm:",
                             "nonlocal",
                             "integration OK",
@@ -1108,6 +1112,7 @@ def exercise():
         "switchyard_check",
         "switchyard_compare",
         "switchyard_duplicates",
+        "switchyard_estimate",
         "switchyard_history",
         "switchyard_logs",
         "switchyard_overview",
@@ -1154,6 +1159,85 @@ def exercise():
                 raise AssertionError(str(a)[:500])
             time.sleep(0.08)
 
+    if sys.argv[1:] == ["estimate"]:
+        from terminal_backends.process_registry import process_registry
+
+        setting = "plugins.entries.switchyard.settings.history_enabled"
+        assert call("estimate") == {"status": "disabled"}
+        set_config_value(setting, "true")
+        assert "error" in call("estimate", duration=1)
+        empty = call("estimate")
+        assert empty["samples"] == 0 and empty["status"] == "insufficient_history"
+        assert not prompts and not (root / "launched").exists()
+        choice = "once"
+        durations, ids = [], []
+        for count in range(1, 5):
+            receipt = call("run")
+            ids.append(receipt["job_id"])
+            assert (
+                process_registry.wait(receipt["process"], timeout=15)["exit_code"] == 0
+            )
+            metrics = status(ids[-1], ["succeeded"])["metrics"]
+            durations.append(metrics["elapsed_seconds"])
+            estimate = call("estimate")
+            assert estimate["samples"] == count, estimate
+            if count < 3:
+                assert (
+                    estimate["status"] == "insufficient_history"
+                    and estimate["total_s"] is None
+                )
+        assert (
+            estimate["status"] == "estimated"
+            and estimate["queue_wait"] == "not_applicable"
+        )
+        assert estimate["execution_s"]["min"] == min(durations)
+        assert estimate["execution_s"]["max"] == max(durations)
+        assert estimate["startup_wait_s"]["min"] >= 0
+        jobs = Path(os.environ["HERMES_HOME"]) / "plugin-data/switchyard/jobs"
+        slow = jobs / ids[durations.index(max(durations))]
+        grant = slow / "grant.json"
+        saved = grant.read_bytes()
+        grant.unlink()
+        try:
+            damaged = call("estimate")
+            assert damaged["status"] == "incomplete" and damaged["samples"] == 3, (
+                damaged
+            )
+            assert damaged["execution_s"] is None and damaged["total_s"] is None
+            assert call("status", job_id=slow.name)["state"] == "succeeded"
+        finally:
+            grant.write_bytes(saved)
+        assert call("estimate") == estimate
+        choice = "deny"
+        assert "error" in call("run")
+        (declined,) = [p for p in jobs.iterdir() if p.name not in ids]
+        meta = declined / "session.json"
+        legacy = json.loads(meta.read_bytes())
+        assert legacy.pop("project") is None
+        meta.write_text(json.dumps(legacy), encoding="utf8")
+        assert call("estimate") == estimate
+        assert legacy.pop("recipe") == "unittest"
+        meta.write_text(json.dumps(legacy), encoding="utf8")
+        assert call("estimate") == estimate
+        assert not any(
+            s in str(estimate) for s in (*ids, session, root.name, "Hello from Hermes")
+        )
+        assert call("estimate") == estimate
+        session = "different-session"
+        assert call("estimate") == empty
+        session = "switchyard-local-check"
+        original = source.read_bytes()
+        source.write_bytes(original + b"# edited\n")
+        assert call("estimate") == empty
+        source.write_bytes(original)
+        assert call("estimate") == estimate
+        assert len(prompts) == 5 and len(panel(session, "list")["jobs"]) == 4
+        assert call("history")["status"] == "empty"
+        set_config_value(setting, "false")
+        assert call("estimate") == {"status": "disabled"}
+        print("estimate: measured ranges, privacy, edit and recovery OK")
+        print("integration OK")
+        return
     if sys.argv[1:] == ["duplicates"]:
         exercise_shared_duplicates(
             root, source, call, session, prompts, set_config_value
@@ -1390,6 +1474,7 @@ def exercise():
 
 if __name__ == "__main__" and sys.argv[1:] in (
     ["fixture"],
+    ["estimate"],
     ["duplicates"],
     ["registry"],
     ["readiness"],
