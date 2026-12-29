@@ -14,7 +14,7 @@ else:
 _FIELDS = ("elapsed_seconds", "cpu_seconds", "total_processes", "peak_commit_bytes")
 
 
-def _valid_interval(row, now):
+def valid_interval(row, now):
     elapsed = row["elapsed_seconds"]
     end = row["finished_at_unix_s"]
     return (
@@ -38,7 +38,7 @@ def predict(snapshot, source, kind):
         if row["state"] != "succeeded":
             excluded[row["state"]] += 1
             continue
-        if not _valid_interval(row, now):
+        if not valid_interval(row, now):
             incomplete = True
             excluded["invalid_interval"] += 1
             continue
