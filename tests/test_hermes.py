@@ -1116,6 +1116,7 @@ def exercise():
         "switchyard_history",
         "switchyard_logs",
         "switchyard_overview",
+        "switchyard_placement",
         "switchyard_projects",
         "switchyard_run",
         "switchyard_status",
@@ -1164,6 +1165,8 @@ def exercise():
 
         setting = "plugins.entries.switchyard.settings.history_enabled"
         assert call("estimate") == {"status": "disabled"}
+        assert call("placement")["windows_timing"] == {"status": "disabled"}
+        assert "error" in call("placement", machine="auto")
         set_config_value(setting, "true")
         assert "error" in call("estimate", duration=1)
         empty = call("estimate")
@@ -1193,6 +1196,13 @@ def exercise():
         assert estimate["execution_s"]["min"] == min(durations)
         assert estimate["execution_s"]["max"] == max(durations)
         assert estimate["startup_wait_s"]["min"] >= 0
+        advice = call("placement")
+        assert advice["windows_timing"] == estimate
+        assert advice["recommendation"] in ("windows", "wait", "unknown")
+        assert advice["cachymain"] == {"status": "unavailable"}
+        assert not any(
+            s in str(advice) for s in (*ids, session, root.name, "Hello from Hermes")
+        )
         jobs = Path(os.environ["HERMES_HOME"]) / "plugin-data/switchyard/jobs"
         slow = jobs / ids[durations.index(max(durations))]
         grant = slow / "grant.json"
@@ -1225,12 +1235,15 @@ def exercise():
         assert call("estimate") == estimate
         session = "different-session"
         assert call("estimate") == empty
+        assert call("placement")["windows_timing"] == empty
         session = "switchyard-local-check"
         original = source.read_bytes()
         source.write_bytes(original + b"# edited\n")
         assert call("estimate") == empty
+        assert call("placement")["windows_timing"] == empty
         source.write_bytes(original)
         assert call("estimate") == estimate
+        assert call("placement")["windows_timing"] == estimate
         assert len(prompts) == 5 and len(panel(session, "list")["jobs"]) == 4
         assert call("history")["status"] == "empty"
         set_config_value(setting, "false")

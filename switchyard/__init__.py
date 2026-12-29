@@ -356,11 +356,58 @@ def switchyard_check(
 
 
 @plugin.tool
+def switchyard_placement(
+    call: ToolCall, project: str | None = None, recipe: str | None = None
+):
+    """Suggest Windows, waiting or checking CachyMain from measured headroom. No execution or transfer. Use both registry names or neither for a single project. Includes this chat's Windows timing estimate if history is enabled."""
+    try:
+        session = call.session_id
+        if not isinstance(session, str) or not session.strip() or call.interrupted:
+            return {"error": "No active session"}
+        selected = preflight(call, project, recipe, advisory=True)
+        from . import history, peer, placement, queue_windows
+
+        folder = jobs(call.services)
+        enabled = history.recording_enabled(call.services)
+
+        def changed():
+            return (
+                call.interrupted
+                or call.session_id != session
+                or jobs(call.services) != folder
+                or history.recording_enabled(call.services) != enabled
+            )
+
+        timing = {"status": "disabled"}
+        if enabled:
+            timing = _timing(call, folder, project, selected, session, changed)
+        if changed():
+            return {"error": "Selection changed; check again."}
+        started = time.monotonic()
+        local = queue_windows.headroom()
+        if changed():
+            return {"error": "Selection changed; check again."}
+        remote = peer.snapshot(call.services)
+        if preflight(call, project, recipe, advisory=True) != selected or changed():
+            return {"error": "Selection changed; check again."}
+        return {
+            "project": project,
+            "recipe": selected[2].name,
+            "windows_timing": timing,
+            **placement.advise(local, remote, started),
+        }
+    except Exception:
+        return {
+            "error": "Cannot advise on this selection. Verify it with switchyard_check."
+        }
+
+
+@plugin.tool
 def switchyard_estimate(
     call: ToolCall, project: str | None = None, recipe: str | None = None
 ):
     """Estimate post-approval startup and execution seconds from this chat's comparable successful Windows checks. Requires history. Not queue time or a deadline. Use both registry names or neither in single-project mode."""
-    from . import estimates, history
+    from . import history
 
     try:
         session = call.session_id
@@ -380,17 +427,22 @@ def switchyard_estimate(
                 or not history.recording_enabled(call.services)
             )
 
-        from . import timing_evidence
-
-        pairs, limited = timing_evidence.collect(
-            folder, session, project, selected, call.services.policy, stopped=stopped
-        )
+        timing = _timing(call, folder, project, selected, session, stopped)
         if preflight(call, project, recipe, advisory=True) != selected or stopped():
             return {"error": "Selection changed; check again."}
+        return timing
     except Exception:
         return {
             "error": "Cannot estimate this selection. Verify it with switchyard_check."
         }
+
+
+def _timing(call, folder, project, selected, session, stopped):
+    from . import estimates, timing_evidence
+
+    pairs, limited = timing_evidence.collect(
+        folder, session, project, selected, call.services.policy, stopped=stopped
+    )
     return {
         "project": project,
         "recipe": selected[2].name,

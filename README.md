@@ -1,6 +1,6 @@
-# Switchyard · Windows runner
+# Switchyard 1.0 · Windows runner
 
-Run checks in **trusted local worktrees** from one Windows Hermes profile. Each run needs your approval. This development build is not a queue. Run the isolated test below before considering a pilot. It does not install anything into your profile. Do not point it at untrusted code: all recipes execute project code under your Windows account. Job Objects manage lifetime, not security isolation.
+Run checks in **trusted local worktrees** from one Windows Hermes profile. Each run needs your approval. The runner starts checks directly. It does not queue or transfer them. Run the isolated test below before considering a pilot. It does not install anything into your profile. Do not point it at untrusted code: all recipes execute project code under your Windows account. Job Objects manage lifetime, not security isolation.
 
 For the separate [scheduling pilot](queue_lab/README.md#interactive-scheduling-pilot-070), try multiple checks on generated projects in a disposable Windows console. The [0.8.0 headroom option](queue_lab/README.md#resource-aware-admission-080) can hold new requests when CPU or RAM is under pressure. Neither mode queues commands from the installed plugin.
 
@@ -26,6 +26,21 @@ For only the end-to-end Hermes exercise: `python -B -X utf8 -m unittest tests.te
 - **Windows plugin and integration tests** uses the pinned Hermes 1.1.1 source and its lockfile with Python 3.14.9 and Node 24. It runs SDK validation, plugin doctor and the tests under `tests/` with a disposable `HERMES_HOME`. When `queue_lab/` is present, it also tests scheduling and recovery, primes the npm cache for the lab’s offline install, and runs the real recipes on generated projects. Keep the Vitest, Vite and Rolldown versions in the workflow aligned with the lab.
 
 These checks do not test live Desktop approval cards or notification delivery. Use the manual pilot below for those.
+
+## Where should I run a check?
+
+Call `switchyard_placement()` for a single project, or `switchyard_placement(project="web", recipe="vitest")` for a configured registry entry. It checks the local prerequisites and returns a recommendation, its reason and the readings behind it. It never requests approval, opens a remote connection, reserves resources or starts anything. Check `switchyard_duplicates` separately before requesting work.
+
+| Recommendation | Interpretation |
+|---|---|
+| `windows` | Prefer the configured worktree. Windows CPU is below 80%, with at least 4 GiB each of available RAM and commit headroom. |
+| `consider_cachymain` | Windows misses a threshold. A fresh [imported sample](#which-machine-has-room) shows CPU below 80%, at least 4 GiB available RAM and the Linux helper lock observed free. Verify Linux compatibility, checkout, dependencies and permission separately. |
+| `wait` | Windows misses a threshold and the peer evidence does not establish an alternative. Recheck later. |
+| `unknown` | A Windows measurement is missing or too old. Even a fresh peer sample cannot establish a local shortage. |
+
+If the selection cannot be verified, there is no recommendation. Check `switchyard_projects` and `switchyard_check` and use a direct path. The thresholds are conservative rules of thumb for these checks, not measured workload requirements. Windows CPU comes from an independent pair of readings about 150 ms apart (accepted interval 0.1–1 second). Local readings older than five seconds at decision time are discarded. The Linux sample is optional and valid for 60 whole seconds. These are separate snapshots. They cannot predict the faster machine. No GPU demand or queue occupancy is inferred; direct work bypasses the legacy queue.
+
+`windows_timing` gives the [same-chat estimate](#how-long-might-another-check-take) when enabled, otherwise `disabled`. Timing inputs are sampled before capacity, not atomically with it. If you edit files during a read, ask again once the checkout is stable. A peer already stale at import-file read time shows its age at that read; fresh samples are checked again at decision time. Past Windows times provide context, not a Linux forecast or a reason to change machines. Placement adds no history records. The anonymous history counts queue observations, not job status calls or ordinary direct commands. Assess changes in repeated polling only with separate comparable usage evidence; a blank interval is not evidence of lower demand.
 
 ## How long might another check take?
 

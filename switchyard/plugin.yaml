@@ -1,10 +1,10 @@
 name: switchyard
-version: 0.6.1
-description: Compare capacity, estimate direct checks from this chat’s timings, inspect legacy queue tickets and run approved Windows checks.
+version: 1.0.0
+description: Recommend placement from measured headroom, estimate direct checks, inspect legacy queue tickets and run approved Windows checks.
 author: Switchyard contributors
 kind: standalone
 requires_hermes: ">=1.1.0"
-provides_tools: [switchyard_blockers, switchyard_cancel, switchyard_capacity, switchyard_check, switchyard_compare, switchyard_duplicates, switchyard_estimate, switchyard_history, switchyard_logs, switchyard_overview, switchyard_projects, switchyard_run, switchyard_status, switchyard_wait, switchyard_workloads]
+provides_tools: [switchyard_blockers, switchyard_cancel, switchyard_capacity, switchyard_check, switchyard_compare, switchyard_duplicates, switchyard_estimate, switchyard_history, switchyard_logs, switchyard_overview, switchyard_placement, switchyard_projects, switchyard_run, switchyard_status, switchyard_wait, switchyard_workloads]
 provides_hooks: [agent_loop_stopped, on_session_end, on_session_finalize, post_approval_response, pre_tool_call]
 config_schema:
   history_enabled:

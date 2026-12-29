@@ -55,21 +55,29 @@ _cpu_lock = threading.Lock()
 _previous = None
 
 
+def _cpu_point():
+    idle, kernel, user = (c.c_uint64() for _ in range(3))
+    if _system(idle, kernel, user):
+        return time.monotonic(), idle.value, kernel.value + user.value  # includes idle
+
+
+def _usage(prior, current, max_seconds):
+    if not prior or not current or not 0.1 <= current[0] - prior[0] <= max_seconds:
+        return None
+    total = current[2] - prior[2]
+    idle = current[1] - prior[1]
+    if total > 0 and 0 <= idle <= total:
+        return round(100 * (1 - idle / total), 1)
+
+
 def _cpu():
     global _previous
     with _cpu_lock:
-        idle, kernel, user = (c.c_uint64() for _ in range(3))
-        if not _system(idle, kernel, user):
-            return None
-        now, total = time.monotonic(), kernel.value + user.value  # includes idle
+        current = _cpu_point()
         prior = _previous
-        if prior and now - prior[0] < 0.1:
-            return None
-        _previous = now, idle.value, total
-        if not prior or now - prior[0] > 30 or total <= prior[2]:
-            return None
-        used = 100 * (1 - (idle.value - prior[1]) / (total - prior[2]))
-        return round(used, 1) if 0 <= used <= 100 else None
+        if current and (not prior or current[0] - prior[0] >= 0.1):
+            _previous = current
+        return _usage(prior, current, 30)
 
 
 def _gpu():
@@ -85,15 +93,25 @@ def _gpu():
     return None
 
 
-def resources():
+def _available():
     mem = _Memory(length=c.sizeof(_Memory))
     valid = _memory(mem)
     return {
         "available_ram_bytes": mem.ram_free if valid else None,
         "available_commit_bytes": mem.commit_free if valid else None,
-        "cpu_percent": _cpu(),
-        "gpu_percent": _gpu(),
     }
+
+
+def resources():
+    return {**_available(), "cpu_percent": _cpu(), "gpu_percent": _gpu()}
+
+
+def headroom():
+    """One independent pair. Do not warm or consume the dashboard's CPU sample."""
+    first = _cpu_point()
+    if first:
+        time.sleep(0.15)
+    return {**_available(), "cpu_percent": _usage(first, _cpu_point(), 1)}
 
 
 def directory(path):
