@@ -50,6 +50,21 @@ The `trials` JSON reports milliseconds. `first_feedback_ms` and `batch_ms` measu
 
 Interrupting a batch closes admission and requests cancellation before joining the benchmark clients. `host.stop()` does this for an embedded recipe lab too. It's a one-way stop for that host; still exit its context to drain and remove projects. A decision already accepted may have started work. If a sensor stays stuck for more than two seconds during shutdown, the lab reports a sampler error after attempting workload cleanup. The sampler thread may remain until the sensor returns.
 
+## Rehearse a routing change (0.9.0)
+
+Run `python -B -X utf8 -m queue_lab.rehearsal --disposable` with the pilot's Windows environment and dedicated trusted scratch. Add `--adaptive` to test headroom checks instead of the fixed pilot. This command runs generated Python tests with one scripted pilot decision. There is no install, live destination, transfer or `--apply` option. It does not read or change a real routing configuration.
+
+Use a short, writable, absolute `QUEUE_LAB_SCRATCH` path (such as `C:/scratch/queue-lab`). The lab uses the on-disk case of a direct scratch directory so approval text still matches exactly. The rehearsal rejects redirected paths, `..`, roots longer than 239 UTF-16 code units and characters outside the runner's workdir alphabet: Unicode letters and numbers, ordinary spaces and `/\:_-.~+@=,`. This leaves room for the generated working directory. Use a shorter path if nested files hit a system limit. A setup failure includes guidance, not your path.
+
+1. **Baseline:** Create private, synthetic routing settings in a new temporary directory. Check a generated project directly in a Windows Job Object. The host only supplies fixtures in direct mode.
+2. **Stage:** Verify a byte-for-byte backup and a candidate route, then replace the temporary settings. Run the same type of check in a fresh lab, with an exact prompt match before approval. Keep one more prompt open and another ticket queued behind it.
+3. **Stop and restore:** Close admission. Require both unresolved tickets to be cancelled without another grant, and the queued ticket never to have started. Missing worker homes or a failed grant scan block verification. Exit the host, verify workspace removal and restore the original settings byte for byte.
+4. **Recheck:** Start a new direct check with new fixtures. This is not a retry of a pilot ticket. Discard the rehearsal files on exit.
+
+Look for exit code 0 and `phase: verified`. Exit 1 identifies a failed phase. `restored` describes settings only: `null` if no rollback attempted, `false` if unverified, `true` after exact readback. A pilot failure or interrupt still attempts rollback but skips the direct recheck. A failed rollback never starts a fallback workload. Exit 2 means invalid options. A forced process kill can leave temporary files; there is no recovery service or automatic replay.
+
+**Decision boundary:** Passing this exercise shows functional recovery on disposable data, not performance parity or readiness for a machine-wide change. Keep ordinary commands direct. Before considering a real migration, compare representative workloads, review any pending or active work with its owner, and agree on an explicit stop and rollback plan. Never copy pending tickets or reuse approvals across hosts.
+
 ## Real recipes in disposable projects (opt in)
 
 `RecipeHost` is a separate, transient lab mode. It uses the same two-slot scheduler, worktree ordering, broker, request IDs and Windows process containment as the fixtures. Each slot starts an isolated CLI process that loads the Switchyard plugin from this checkout. Nothing is installed into Hermes. There is no connection to the live queue or your existing projects. Use trusted local scratch only: a Job Object controls lifetime, not access to your account.
