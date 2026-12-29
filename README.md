@@ -1,4 +1,4 @@
-# Switchyard 1.0 · Windows runner
+# Switchyard 1.1 · Windows runner
 
 Run checks in **trusted local worktrees** from one Windows Hermes profile. Each run needs your approval. The runner starts checks directly. It does not queue or transfer them. Run the isolated test below before considering a pilot. It does not install anything into your profile. Do not point it at untrusted code: all recipes execute project code under your Windows account. Job Objects manage lifetime, not security isolation.
 
@@ -26,6 +26,29 @@ For only the end-to-end Hermes exercise: `python -B -X utf8 -m unittest tests.te
 - **Windows plugin and integration tests** uses the pinned Hermes 1.1.1 source and its lockfile with Python 3.14.9 and Node 24. It runs SDK validation, plugin doctor and the tests under `tests/` with a disposable `HERMES_HOME`. When `queue_lab/` is present, it also tests scheduling and recovery, primes the npm cache for the lab’s offline install, and runs the real recipes on generated projects. Keep the Vitest, Vite and Rolldown versions in the workflow aligned with the lab.
 
 These checks do not test live Desktop approval cards or notification delivery. Use the manual pilot below for those.
+
+## What is running outside the queue?
+
+`switchyard_direct()` reports observed direct work in this Windows profile. **Off by default**, even when legacy queue history is enabled. It does not hook the shell, enumerate processes, change approvals, queue commands or add a new way to start work through Hermes. An ordinary command you don't wrap stays invisible.
+
+To opt in as the operator, use a local terminal with `HERMES_HOME` pointing to the intended profile. From the repository root in PowerShell (or use the installed `switchyard/track.py`):
+
+```powershell
+python -I -B switchyard/track.py status
+python -I -B switchyard/track.py enable
+python -I -B switchyard/track.py run --kind test -- python.exe -I -c "print(6*7)"
+```
+
+Ask Hermes for `switchyard_direct()` while a check runs and again when it finishes. Use `python -I -B switchyard/track.py disable` to stop sharing. Check `status` for `{"enabled": false}`; if a file is busy, retry the setting change. Disabling does not stop workloads or erase stored files. Re-enabling starts a new series, not a continuation of old or in-flight measurements. This setting is independent of `history_enabled`; changing it does not change existing job results or logs.
+
+Use a full, direct profile path on a fixed Windows drive, not a junction or short alias. A wrapped command inherits your environment and standard streams. Tracking uses a Windows Job Object: after the main process exits, descendants get half a second to finish before termination. Don't use this for work that must outlive its launcher. Ctrl+C requests cancellation (130). Otherwise the wrapper returns the program's exit code; bad arguments return 2, disabled tracking or failure to start returns 125 without an automatic fallback. A terminal entry covers the attempted launch, so a failed start can appear as `failed` with no processes.
+
+`plugin-data/switchyard/direct` holds the series marker and one measurement per tracked invocation, including timestamps. A scan reads up to 1,024 entries, not necessarily the newest. `abandoned` means the tracking lease ended without a final measurement, not that cleanup succeeded. Counts are snapshots and may miss a launch or update; don't use them to decide whether a machine is idle. Completed and abandoned entries expire from the report after 30 days. Disk cleanup is best effort on later tracked finishes, sampling up to 32 entries within a bounded scan. Files can remain on disk longer, especially when disabled.
+
+- **Switchyard:** New checks that actually launch contribute measurements automatically while enabled. Each still requires its own normal approval. Denials do not count. Measurement is best effort, never a reason to retry. Use the original receipt for the outcome and cleanup evidence.
+- **Terminal:** Explicitly wrap a trusted, finite Windows executable, not a daemon or a batch file. The kind is your label: `test`, `build`, `browser`, `install`, `render` or `other`. The operator runs the command directly with their own permissions. This is not a sandbox or a way to approve an agent action. Wrap a workload once; nesting wrappers can count an overlapping tree more than once.
+- **Visibility:** Only a local Hermes session (CLI, TUI or Desktop with a local Windows terminal) can request this report. Messaging sessions, cron jobs and missing session context do not qualify. The local profile shares counts by source, kind and state across its chats. `running` is the observed count, not all work on the machine. A disabled or unavailable view gives no count. `limited` means evidence is incomplete. The view never grants control over a job. No commands, paths, logs, PIDs, job IDs or chat names are stored in these measurements. Even a single workload can be inferred from its group, so enable only in a trusted profile.
+- **Measures:** Elapsed seconds sum individual durations, including overlaps. CPU seconds count processor time across the tree, not a CPU percentage. The largest individual peak is committed memory, not physical RAM, current consumption or a simultaneous peak across jobs. Process counts include descendants, not just currently active processes. Check each sample count; unavailable counters aren't measured zeros. The window is up to 30 days, not continuous monitoring.
 
 ## Where should I run a check?
 

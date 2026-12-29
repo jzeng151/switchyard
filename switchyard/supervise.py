@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 from contextlib import ExitStack, suppress
+from functools import partial
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -109,7 +110,22 @@ def startup_failure(message):
     )
 
 
-def execute(job, root, timeout, plan, *, evidence=None):
+def _tracking(job):
+    # Check consent before launch. Load optional support before the final
+    # grant check, never between that check and creation of the process.
+    if job.parent.name == "jobs":
+        with suppress(Exception):
+            if __package__:
+                from . import direct
+            else:
+                import direct
+            token = direct.generation(job.parent.parent)
+            if token is not None:
+                return partial(direct.begin, expected=token)
+    return None
+
+
+def execute(job, root, timeout, plan, *, evidence=None, begin=None):
     with ExitStack() as stack:
         if native is None:
             return startup_failure(
@@ -135,13 +151,30 @@ def execute(job, root, timeout, plan, *, evidence=None):
                 )
             stack.callback(native.close, proc)
 
+        # No launch, no direct profile. The writer checks consent again.
+        # Never turn a telemetry fault into a failed check or a second launch.
+        profile = None
+        if begin is not None:
+            with suppress(Exception):
+                if __package__:
+                    from .direct import Publisher
+                else:
+                    from direct import Publisher
+                profile = Publisher(
+                    partial(begin, job.parent.parent, "switchyard", plan.name)
+                )
+                stack.callback(profile.close)
+
         def measure(*, finished=False):
-            return {
+            metrics = {
                 "started_at_unix_s": started_at,
                 "finished_at_unix_s": time.time() if finished else None,
                 "elapsed_seconds": time.monotonic() - started,
                 **native.accounting(tree),
             }
+            if profile is not None and not finished:
+                profile.submit(None, metrics)
+            return metrics
 
         marker = job / "match.json"
         if evidence:
@@ -163,6 +196,8 @@ def execute(job, root, timeout, plan, *, evidence=None):
         state = end_state or ("failed" if rc else "succeeded")
         if not empty or rc is None:
             state = "cleanup_unverified"
+        if profile is not None:
+            profile.submit(state, metrics)
         return dict(
             exit_code=rc,
             state=state,
@@ -220,6 +255,7 @@ def run_check(job, root, timeout, name, grant):
     else:
         try:
             evidence = duplicates.evidence(job, grant, start)
+            begin = _tracking(job)
             plan = approved_recipe(job, root, timeout, name, sys.argv[6], grant)
             if plan is None:
                 result = dict(
@@ -229,7 +265,9 @@ def run_check(job, root, timeout, name, grant):
                     output_complete=True,
                 )
             else:
-                result = execute(job, root, timeout, plan, evidence=evidence)
+                result = execute(
+                    job, root, timeout, plan, evidence=evidence, begin=begin
+                )
         except Exception as exc:
             result = dict(
                 state="cleanup_unverified",

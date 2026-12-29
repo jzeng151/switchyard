@@ -10,7 +10,10 @@ import time
 from ctypes import wintypes as w
 from pathlib import Path
 
-from .native import api, close, wait
+if __package__:
+    from .native import api, close, wait
+else:  # The isolated supervisor and terminal tracker load siblings directly.
+    from native import api, close, wait
 
 _open = api(
     "CreateFileW",

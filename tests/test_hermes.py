@@ -34,6 +34,9 @@ class Hermes(unittest.TestCase):
     def test_timing_estimate_in_isolated_home(self):
         self.run_isolated("estimate")
 
+    def test_direct_activity_in_isolated_home(self):
+        self.run_isolated("direct")
+
     def run_isolated(self, scenario):
         scratch = Path(os.environ["HERMES_HOME"]) / "cache/scratch"
         scratch.mkdir(parents=True, exist_ok=True)
@@ -105,6 +108,7 @@ class Hermes(unittest.TestCase):
                             "desktop-stop result",
                             "panel:",
                             "duplicates:",
+                            "direct:",
                             "estimate:",
                             "npm:",
                             "nonlocal",
@@ -1111,6 +1115,7 @@ def exercise():
         "switchyard_capacity",
         "switchyard_check",
         "switchyard_compare",
+        "switchyard_direct",
         "switchyard_duplicates",
         "switchyard_estimate",
         "switchyard_history",
@@ -1160,6 +1165,114 @@ def exercise():
                 raise AssertionError(str(a)[:500])
             time.sleep(0.08)
 
+    if sys.argv[1:] == ["direct"]:
+        from terminal_backends.process_registry import process_registry
+
+        cli = [sys.executable, "-I", "-B", str(PLUGIN / "track.py")]
+
+        def operator(*args):
+            return subprocess.run(
+                cli + list(args), check=True, timeout=15, capture_output=True
+            )
+
+        assert call("direct") == {"status": "disabled"}
+        assert "error" in call("direct", command="invalid")
+        operator("enable")
+        assert call("direct")["groups"] == []
+        assert "error" in call("run")  # No decision, no measurement.
+        assert call("direct")["groups"] == []
+        choice = "once"
+        source.write_text(
+            "import unittest,time\nfrom pathlib import Path\nclass Case(unittest.TestCase):\n"
+            ' def test_it(self):\n  print("PRIVATE-OUTPUT")\n  Path("launched").touch()\n'
+            '  end=time.monotonic()+25\n  while not Path("done").exists() and time.monotonic()<end:time.sleep(.03)\n'
+        )
+        receipt = call("run")
+        job = receipt["job_id"]
+        other = "direct-peer"
+        try:
+            until = time.monotonic() + 15
+            while not (root / "launched").exists():
+                assert time.monotonic() < until
+                time.sleep(0.05)
+            # The check and telemetry run independently after process creation.
+            while True:
+                seen = call("direct", chat=other)
+                if seen.get("running") == 1 and not seen["limited"]:
+                    break
+                assert time.monotonic() < until, seen
+                time.sleep(0.05)
+            assert call("cancel", chat=other, job_id=job) == {"error": "Unknown job"}
+            assert call("status", chat=other, job_id=job) == {"error": "Unknown job"}
+            cmd = operator(
+                "run",
+                "--kind",
+                "build",
+                "--",
+                sys.executable,
+                "-I",
+                "-c",
+                "print('PRIVATE-COMMAND')",
+            )
+            assert cmd.stdout.strip() == b"PRIVATE-COMMAND"
+            both = call("direct", chat=session)
+            assert both["running"] == 1 and len(both["groups"]) == 2, both
+        finally:
+            (root / "done").touch()
+            event = process_registry.wait(receipt["process"], timeout=12)
+        assert event["exit_code"] == 0
+        result = call("status", chat=session, job_id=job)
+        assert result["tree_empty"] and result["state"] == "succeeded"
+        final = call("direct", chat=other)
+        assert final["running"] == 0 and not final["limited"], final
+        groups = {g["source"]: g for g in final["groups"]}
+        assert (
+            groups["terminal"]["kind"] == "build"
+            and groups["switchyard"]["kind"] == "unittest"
+        )
+        assert all(
+            g["state"] == "succeeded" and g["count"] == 1 for g in groups.values()
+        )
+        assert (
+            groups["switchyard"]["cpu_seconds_sum"] == result["metrics"]["cpu_seconds"]
+        )
+        assert (
+            groups["switchyard"]["max_peak_commit_bytes"]
+            == result["metrics"]["peak_commit_bytes"]
+        )
+        assert not any(
+            s in str((seen, both, final))
+            for s in (job, receipt["process"], root.name, session, other, "PRIVATE-")
+        )
+        assert len(prompts) == 2
+        for platform in (
+            "telegram",
+            "discord",
+            "cron",
+            "",
+            "tui",
+            "desktop",
+            "local",
+            "cli",
+        ):
+            set_session_vars(
+                platform=platform, session_key="sy-local-route", session_id=session
+            )
+            report = call("direct")
+            if platform in ("cli", "local", "tui", "desktop"):
+                assert report == final, (platform, report)
+            else:
+                assert report == {"status": "unavailable"}, (platform, report)
+        operator("disable")
+        assert call("direct") == {"status": "disabled"}
+        operator("enable")
+        assert call("direct")["groups"] == []
+        assert call("status", chat=session, job_id=job) == result
+        print(
+            "direct: explicit opt-in, simultaneous sources, privacy, counters and opt-out OK"
+        )
+        print("integration OK")
+        return
     if sys.argv[1:] == ["estimate"]:
         from terminal_backends.process_registry import process_registry
 
@@ -1487,6 +1600,7 @@ def exercise():
 
 if __name__ == "__main__" and sys.argv[1:] in (
     ["fixture"],
+    ["direct"],
     ["estimate"],
     ["duplicates"],
     ["registry"],
