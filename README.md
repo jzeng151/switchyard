@@ -2,6 +2,8 @@
 
 Run checks in **trusted local worktrees** from one Windows Hermes profile. Each run needs your approval. This development build is not a queue. Run the isolated test below before considering a pilot. It does not install anything into your profile. Do not point it at untrusted code: all recipes execute project code under your Windows account. Job Objects manage lifetime, not security isolation.
 
+For the separate [0.7.0 scheduling pilot](queue_lab/README.md#interactive-scheduling-pilot-070), try multiple checks on generated projects in a disposable Windows console. The pilot does not queue commands from the installed plugin.
+
 ## Try it without enabling it
 
 Use a native Windows Hermes Python environment with `hermes_sdk` and `psutil` (tests). The supervisor uses Python’s standard library to call Windows Job Object APIs directly. It does not need `pywin32`, even if the gateway launches a different Python from the terminal. Reference runtime: Hermes 1.1.1, Python 3.14.9, Windows 11 x64, Git Bash terminal. From this folder with an active `HERMES_HOME`:
