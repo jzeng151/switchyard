@@ -4,6 +4,8 @@ Run checks in **trusted local worktrees** from one Windows Hermes profile. Each 
 
 For the separate [scheduling pilot](queue_lab/README.md#interactive-scheduling-pilot-070), try multiple checks on generated projects in a disposable Windows console. The [0.8.0 headroom option](queue_lab/README.md#resource-aware-admission-080) can hold new requests when CPU or RAM is under pressure. Neither mode queues commands from the installed plugin.
 
+The [0.9.0 migration rehearsal](queue_lab/README.md#rehearse-a-routing-change-090) stages and rolls back synthetic routing settings. It never switches the live runner.
+
 ## Try it without enabling it
 
 Use a native Windows Hermes Python environment with `hermes_sdk` and `psutil` (tests). The supervisor uses Python’s standard library to call Windows Job Object APIs directly. It does not need `pywin32`, even if the gateway launches a different Python from the terminal. Reference runtime: Hermes 1.1.1, Python 3.14.9, Windows 11 x64, Git Bash terminal. From this folder with an active `HERMES_HOME`:

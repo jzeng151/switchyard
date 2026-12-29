@@ -137,7 +137,10 @@ def scratch_root():
     if not base.is_absolute() or base.drive.startswith("\\\\"):
         raise ValueError("QUEUE_LAB_SCRATCH must be an absolute local directory")
     base.mkdir(parents=True, exist_ok=True)
-    return base
+    # Use the on-disk case before creating workspaces: the dispatcher and
+    # the approval prompt compare exact strings. Never substitute a redirect.
+    canonical = base.resolve(strict=True)
+    return canonical if canonical == base else base
 
 
 def validate_request_id(value):

@@ -96,4 +96,4 @@ jobs:
           npm install --prefix $cacheProject.FullName --ignore-scripts --no-save --no-package-lock --no-audit --no-fund vitest@4.1.12 vite@8.4.3 rolldown@1.4.0
       - name: Test disposable Python, npm and Vitest recipes
         if: hashFiles('queue_lab/**') != ''
-        run: python -B -X utf8 -m unittest -v queue_lab.recipe_checks queue_lab.test_admission queue_lab.test_benchmark
+        run: python -B -X utf8 -m unittest -v queue_lab.recipe_checks queue_lab.test_admission queue_lab.test_benchmark queue_lab.test_rehearsal
