@@ -160,24 +160,72 @@ def run(data, kind, argv):
         signal.signal(signal.SIGINT, previous)
 
 
-def forecast(data, kind):
-    if __package__:
-        from .prediction import predict
-    else:
-        from prediction import predict
-
+def operator_policy(data):
     class Operator:
         # Local CLI, not an SDK call. Restrict reads to this profile's store.
         @staticmethod
         def check_read(path):
             return path != data and not path.is_relative_to(data / "direct")
 
-    return predict(direct.observe(data, Operator), "terminal", kind)
+    return Operator
+
+
+def forecast(data, kind):
+    if __package__:
+        from .prediction import predict
+    else:
+        from prediction import predict
+
+    return predict(direct.observe(data, operator_policy(data)), "terminal", kind)
+
+
+def shadow_command(args):
+    if __package__:
+        from . import shadow_window
+    else:
+        import shadow_window
+
+    reading = args == ["shadow"]
+    if not reading and not (
+        len(args) == 3
+        and args[1] == "--seconds"
+        and 1 <= len(args[2]) <= 4
+        and args[2].isascii()
+        and args[2].isdecimal()
+        and not args[2].startswith("0")
+        and 2 <= int(args[2]) <= shadow_window.shadow.MAX_SECONDS
+    ):
+        return refuse("Usage: track.py shadow [--seconds 2..3600]", 2)
+    data = profile_data()
+    policy = operator_policy(data)
+    if reading:
+        result = shadow_window.read(data, policy)
+    else:
+
+        def ready():
+            print(
+                "Observing direct starts. No work will be delayed.",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        result = shadow_window.capture(data, policy, int(args[2]), ready=ready)
+    print(json.dumps(result, allow_nan=False))
+    return 0
 
 
 def main(args):
     if direct is None:
         return refuse("Switchyard requires the native Windows tracker.")
+    if args[:1] == ["shadow"]:
+        try:
+            return shadow_command(args)
+        except KeyboardInterrupt:
+            return refuse("Shadow observation interrupted.", 130)
+        except Exception:
+            return refuse(
+                "Shadow observation unavailable. Check HERMES_HOME, direct opt-in, system clock, other windows and storage."
+            )
     predicting = (
         len(args) == 3
         and args[:2] == ["predict", "--kind"]
@@ -196,7 +244,7 @@ def main(args):
         )
     ):
         return refuse(
-            "Usage: track.py enable | disable | status | predict --kind KIND | run --kind KIND -- program.exe [args ...]",
+            "Usage: track.py enable | disable | status | shadow [--seconds N] | predict --kind KIND | run --kind KIND -- program.exe [args ...]",
             2,
         )
     try:

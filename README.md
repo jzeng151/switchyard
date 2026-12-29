@@ -1,4 +1,4 @@
-# Switchyard 1.2 · Windows runner
+# Switchyard 1.3 · Windows runner
 
 Run checks in **trusted local worktrees** from one Windows Hermes profile. Each run needs your approval. The runner starts checks directly. It does not queue or transfer them. Run the isolated test below before considering a pilot. It does not install anything into your profile. Do not point it at untrusted code: all recipes execute project code under your Windows account. Job Objects manage lifetime, not security isolation.
 
@@ -65,6 +65,26 @@ This reads only the current direct tracking series, including its existing 1.1 m
 - **`insufficient_history` or `incomplete`:** No ranges. The first means fewer than three successes. The second means a limited scan or an invalid matching success interval. Execution needs distinct, ordered timestamps, no future finish, and at least one nanosecond elapsed, agreeing with wall time within 0.25 seconds. A disabled or unavailable store supplies no counts.
 
 `average_cores` divides CPU seconds by elapsed seconds **for each run** before combining them. It is not a peak or percentage. `peak_commit_bytes` is peak committed memory, not physical RAM. `total_processes` includes descendants, not simultaneous workers. The ranges describe previous successes across local chats, not a guarantee or a confidence interval. They can mix different projects and input sizes. For time on **this** checkout with **these** inputs use `switchyard_estimate` instead.
+
+## Would waiting have helped?
+
+**Shadow mode observes; it never queues a job.** A separate foreground command collects a short Windows sample while you run work as usual. It uses the same explicit profile and direct tracking opt-in as above. There is no automatic observation, shell hook or change to approval. The launch, cancellation and timeout paths do not consult the observer or scan history.
+
+```powershell
+# With direct tracking already enabled in this profile:
+python -I -B switchyard/track.py shadow --seconds 60
+```
+
+Wait for `Observing direct starts` on stderr. In another terminal with the same `HERMES_HOME`, use `track.py run` as above, or request an approved check in Hermes. Leave time for sampling before the window closes. Unwrapped commands are invisible. Use 2–3600 whole seconds. One observer per profile; Ctrl+C stops the observer, not your jobs. Scanning the tracking store before and after the window adds time to this command only.
+
+Read the **last completed window** with `switchyard_shadow()` from a local chat or `python -I -B switchyard/track.py shadow` from a terminal. Neither starts sampling. Check `opened` and `closed` (Unix seconds, rounded down); a new window may still be running. The observer captures independent CPU pairs and memory snapshots roughly every 400 ms, not a continuous trace. `samples` includes `missing_samples`. Missing or stale readings do not mean idle.
+
+1. At opening, use the existing resource predictions for each source and kind. Fewer than three successes or partial coverage gives `unknown`. A median of at least 10 seconds elapsed, one average CPU core **or** 512 MiB peak commit qualifies as expensive. Other measured types take the hypothetical `fast_path` even under pressure. A terminal success follows the root exit code, not proof every descendant completed.
+2. For expensive starts, the last sample ending strictly before launch must be at most one second old. CPU at least 80%, available RAM below 4 GiB or commit headroom below 4 GiB gives `would_wait`; otherwise `would_start`. Missing data gives `unknown`. These are trial thresholds, not admission rules. If existing measurements are ahead of the observer's clock, capture stops without replacing the previous report. Check the system clock and retry once the timestamps have passed.
+3. Each group's `pressure`, `clear` and `unknown` counts describe **later** samples entirely inside the first five seconds of measured execution, bounded by the window. Any observed pressure counts. Clear requires at least one usable reading without missing readings or gaps over one second. Brief jobs can have no later reading. `excluded` counts observed starts without a measured process or usable interval, including abandoned and unverified records. Failures, cancellations and timeouts with measured execution still count. Running work uses the last published elapsed time.
+4. For `would_wait` only, `recovered` counts starts with a first clear follow-up before a gap or missing reading. `wait_ms_sum` sums milliseconds from launch to those readings only. Divide by `recovered`, **not** by all starts. No recovery means the wait is unknown, not zero. Overlapping jobs can share pressure readings. The numbers don't establish causation, savings or what would actually have happened had the jobs waited.
+
+The observer keeps raw samples in memory. Only a successful window replaces `plugin-data/switchyard/direct/shadow.json` with aggregate counts, window times and a local series marker. No workload identifiers, commands, paths or logs are included. Reads return `disabled`, `empty` (no report for this series), `expired` (over 30 days) or `unavailable` instead of counts when appropriate. Disabling hides the result; re-enabling starts fresh. The old file can remain until the next successful capture. A limited direct scan, changed consent, concurrent observer or storage error refuses capture (125). Check the profile, direct tracking and file locks before retrying. A malformed report is not overwritten; move it aside manually after inspection. As with direct tracking, a missed or late publication can omit work. A quiet report cannot prove the machine was idle.
 
 ## Where should I run a check?
 

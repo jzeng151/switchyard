@@ -1,10 +1,10 @@
 name: switchyard
-version: 1.2.0
-description: Predict resource needs from opted-in workload measurements, recommend placement and run approved Windows checks.
+version: 1.3.0
+description: Compare hypothetical waits with observed Windows pressure, predict resources and run approved checks directly.
 author: Switchyard contributors
 kind: standalone
 requires_hermes: ">=1.1.0"
-provides_tools: [switchyard_blockers, switchyard_cancel, switchyard_capacity, switchyard_check, switchyard_compare, switchyard_direct, switchyard_duplicates, switchyard_estimate, switchyard_history, switchyard_logs, switchyard_overview, switchyard_placement, switchyard_predict, switchyard_projects, switchyard_run, switchyard_status, switchyard_wait, switchyard_workloads]
+provides_tools: [switchyard_blockers, switchyard_cancel, switchyard_capacity, switchyard_check, switchyard_compare, switchyard_direct, switchyard_duplicates, switchyard_estimate, switchyard_history, switchyard_logs, switchyard_overview, switchyard_placement, switchyard_predict, switchyard_projects, switchyard_run, switchyard_shadow, switchyard_status, switchyard_wait, switchyard_workloads]
 provides_hooks: [agent_loop_stopped, on_session_end, on_session_finalize, post_approval_response, pre_tool_call]
 config_schema:
   history_enabled:

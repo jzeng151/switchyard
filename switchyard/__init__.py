@@ -274,7 +274,7 @@ def _local_chat(call):
     )
 
 
-def _direct_report(call, selection=None):
+def _direct_report(call, report, selection=None):
     try:
         require_local(call.services)
         session = call.session_id
@@ -282,7 +282,7 @@ def _direct_report(call, selection=None):
             return {"error": "No active session"}
         if not _local_chat(call):
             return {"status": "unavailable"}
-        from . import direct, direct_view
+        from . import direct
 
         if selection is not None:
             try:
@@ -301,9 +301,19 @@ def _direct_report(call, selection=None):
                 or call.services.host_settings.get("terminal.backend") != "local"
             )
 
+        if report == "shadow":
+            from . import shadow_window
+
+            return shadow_window.read(
+                folder,
+                call.services.policy,
+                stopped=lambda: stopped() or not _local_chat(call),
+            )
         view = direct.observe(folder, call.services.policy, stopped=stopped)
         if selection is None:
-            result = direct_view.summarize(view)
+            from .direct_view import summarize
+
+            result = summarize(view)
         else:
             from .prediction import predict
 
@@ -318,13 +328,19 @@ def _direct_report(call, selection=None):
 @plugin.tool
 def switchyard_direct(call: ToolCall):
     """Read this profile's opt-in resource totals for direct Switchyard checks and explicitly wrapped terminal workloads. Does not inspect other processes, start work or provide job controls."""
-    return _direct_report(call)
+    return _direct_report(call, "direct")
 
 
 @plugin.tool
 def switchyard_predict(call: ToolCall, source: str, kind: str):
     """Estimate workload resource ranges from this profile's opted-in successes. Use source switchyard with kind unittest, npm-test, npm-build, vitest or playwright; or terminal with test, build, browser, install, render or other. Read-only, not approval or a reservation."""
-    return _direct_report(call, (source, kind))
+    return _direct_report(call, "predict", (source, kind))
+
+
+@plugin.tool
+def switchyard_shadow(call: ToolCall):
+    """Read the last explicit Windows shadow window: hypothetical waits vs pressure during direct work. No sampling, execution, reservations or queue changes."""
+    return _direct_report(call, "shadow")
 
 
 @plugin.tool

@@ -1125,6 +1125,7 @@ def exercise():
         "switchyard_predict",
         "switchyard_projects",
         "switchyard_run",
+        "switchyard_shadow",
         "switchyard_status",
         "switchyard_wait",
         "switchyard_workloads",
@@ -1177,6 +1178,8 @@ def exercise():
             )
 
         assert call("direct") == {"status": "disabled"}
+        assert call("shadow") == {"status": "disabled"}
+        assert "error" in call("shadow", seconds=3)
         assert "error" in call("direct", command="invalid")
         selection = {"source": "terminal", "kind": "build"}
         assert call("predict", **selection) == {"status": "disabled"}
@@ -1185,6 +1188,82 @@ def exercise():
         assert "error" in call("predict", source="switchyard", kind="build")
         operator("enable")
         assert call("direct")["groups"] == []
+        assert call("shadow") == {"status": "empty"}
+        window = subprocess.Popen(
+            cli + ["shadow", "--seconds", "7"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        worker = None
+        release = Path("release-shadow")
+        try:
+            assert (
+                window.stderr.readline().strip()
+                == b"Observing direct starts. No work will be delayed."
+            )
+            # Keep the measured worker alive through the closing snapshot. Its
+            # final telemetry write is best effort and not a completion signal.
+            worker = subprocess.Popen(
+                cli
+                + [
+                    "run",
+                    "--kind",
+                    "render",
+                    "--",
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    "import time\nfrom pathlib import Path\n"
+                    "end=time.monotonic()+28\n"
+                    "while not Path('release-shadow').exists() and time.monotonic()<end:time.sleep(.04)\n"
+                    "assert Path('release-shadow').exists()\n",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            until = time.monotonic() + 12
+            while True:
+                live = call("direct")
+                if (
+                    live.get("running") == 1
+                    and live["groups"][0]["process_samples"] == 1
+                ):
+                    break
+                assert (
+                    time.monotonic() < until
+                    and worker.poll() is None
+                    and window.poll() is None
+                ), live
+                time.sleep(0.08)
+            assert window.poll() is None, live
+            output, errors = window.communicate(timeout=15)
+            assert window.returncode == 0, errors
+            assert worker.poll() is None
+        finally:
+            release.touch()
+            if window.poll() is None:
+                window.kill()
+                window.wait(timeout=5)
+            if worker is not None:
+                _, stderr = worker.communicate(timeout=10)
+                assert worker.returncode == 0, stderr
+        shared = call("shadow", chat="peer-shadow")
+        assert json.loads(output) == shared == json.loads(operator("shadow").stdout), (
+            shared
+        )
+        assert (
+            shared["excluded"] == 0
+            and len(shared["groups"]) == 1
+            and shared["groups"][0]["decision"] == "unknown"
+            and shared["groups"][0]["count"] == 1
+        ), shared
+        assert call("shadow", chat=session) == shared and not prompts
+        set_session_vars(platform="telegram", session_key="remote", session_id=session)
+        assert call("shadow") == {"status": "unavailable"}
+        assert call("shadow", chat=session) == shared
+        operator("disable")
+        operator("enable")
+        assert call("shadow") == {"status": "empty"}
         assert "error" in call("run")  # No decision, no measurement.
         assert call("direct")["groups"] == []
         choice = "once"
