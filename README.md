@@ -1,4 +1,4 @@
-# Switchyard · Windows runner 0.5.2
+# Switchyard · Windows runner
 
 Run checks in **trusted local worktrees** from one Windows Hermes profile. Each run needs your approval. This development build is not a queue. Run the isolated test below before considering a pilot. It does not install anything into your profile. Do not point it at untrusted code: all recipes execute project code under your Windows account. Job Objects manage lifetime, not security isolation.
 
@@ -18,10 +18,35 @@ For only the end-to-end Hermes exercise: `python -B -X utf8 -m unittest tests.te
 
 [Switchyard CI](https://github.com/jzeng151/switchyard/actions/workflows/ci.yml) runs on pull requests, pushes to `main` and manual dispatch. A newer push to a PR cancels the older run. The workflow has read-only repository access and does not deploy or require model credentials.
 
-- **Lint and Desktop panel** runs Ruff and the Node 24 component tests on Linux. To use the same dependencies locally instead of a Desktop checkout, run `npm ci --prefix tests/panel --ignore-scripts` and set `HERMES_DESKTOP_DIR` to the absolute `tests/panel` directory before running `node --test tests/test_panel.mjs`.
+- **Lint and Desktop panel** runs Ruff, the standalone capacity exporter tests and the Node 24 component tests on Linux. To use the same dependencies locally instead of a Desktop checkout, run `npm ci --prefix tests/panel --ignore-scripts` and set `HERMES_DESKTOP_DIR` to the absolute `tests/panel` directory before running `node --test tests/test_panel.mjs`.
 - **Windows plugin and integration tests** uses the pinned Hermes 1.1.1 source and its lockfile with Python 3.14.9 and Node 24. It runs SDK validation, plugin doctor and the tests under `tests/` with a disposable `HERMES_HOME`. When `queue_lab/` is present, it also tests scheduling and recovery, primes the npm cache for the lab’s offline install, and runs the real recipes on generated projects. Keep the Vitest, Vite and Rolldown versions in the workflow aligned with the lab.
 
 These checks do not test live Desktop approval cards or notification delivery. Use the manual pilot below for those.
+
+## Which machine has room?
+
+Ask `switchyard_compare()` for Windows queue and resource measurements alongside the last **operator-imported** CachyMain sample. The tool takes no arguments. It never opens SSH, sends code, starts jobs or reserves a machine. It uses one Windows capacity read, recorded as `capacity` if local history is on. Peer data does not enter history.
+
+| `cachymain.status` | What the scan knows |
+|---|---|
+| `fresh` | Sample age 0–60 whole seconds, available RAM in bytes, logical CPUs, CPU percentage and `heavy_busy`. A `null` measurement is unknown. |
+| `stale` | Only the age is shown. Refresh before comparing. |
+| `unavailable` | No readable, valid local sample. Check the import and clocks. This does **not** mean idle. |
+
+`heavy_busy` concerns the Linux helper’s single `~/agent-work/lock`, not every process or the Windows queue. Run the exporter on the same host and in the same process namespace as the helper: the kernel’s lock table may hide holders outside that view. A matching inode on a different device (for example, a Btrfs subvolume) makes the lock reading unknown unless an exact holder is also visible. A free lock or low CPU percentage says nothing about project compatibility. These samples are taken at different times. Neither establishes which machine will finish first. Zero available RAM means no headroom, not missing data.
+
+### Refresh the Linux sample (optional, operator only)
+
+Use a trusted checkout on each machine. On Linux, run `python3 -I -B capacity/export_linux.py` as the user who runs the helper. The exporter writes one aggregate JSON line. Transfer that line through an authenticated channel. From the Windows checkout in a Hermes Python environment, check that `HERMES_HOME` names the intended profile and run `python -B -m capacity.import_windows < sample.json` in Git Bash. Do not import untrusted data: the format cannot prove where it came from.
+
+For an existing trusted SSH alias and checkout, these steps can be combined. Replace the alias and directory with your own. The remote command runs only the installed sampler; Switchyard itself has no network access or login setup for this feature.
+
+```bash
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes my-linux-host \
+  'python3 -I -B ~/switchyard/capacity/export_linux.py' | python -B -m capacity.import_windows
+```
+
+The importer validates a maximum of 1 KiB and replaces only `plugin-data/switchyard/cachymain.json` under the explicit profile. Invalid, stale, future-dated or older samples cannot replace a valid newer reading. For equal timestamps the last successful import wins. A simultaneous import may be refused; take a new sample if needed. A failed refresh is not proof the peer is offline. The file persists until replaced or removed. Use a private, direct local folder. To stop sharing, stop importing and remove only that file.
 
 ## Is the shared Windows queue busy?
 
@@ -41,7 +66,7 @@ For two nonexclusive tickets in the same repository, the observer infers separat
 
 The source is `%LOCALAPPDATA%\heavy-queue` or an operator-set `HEAVY_QUEUE_DIR` on a direct local fixed drive. Use a trusted directory. The observer checks ticket names, owner process lifetime and start time, not the owner’s identity. It allows up to 120 seconds of clock skew before process start for `since`, without capping queue or run time. Reads are bounded (128 directory entries, 16 KiB per ticket) and not atomic. Missing, inaccessible or oversized directories give `unknown`; stale, unreadable or malformed tickets give `partial`. In either case counts are `null`, **not idle**, and waiters’ blockers are `unknown`. Retry later; the observer never cleans up tickets.
 
-**Try a fake queue** from this checkout in a Windows Hermes Python environment with a disposable `HERMES_HOME`: `python -B -X utf8 -m unittest -v tests.test_hermes.Hermes.test_observer_in_isolated_home`. It creates a private `LOCALAPPDATA`, holds a synthetic ticket open, calls all five observation tools and the history tool through Hermes and checks the registered Desktop RPC against up to 128 tickets. No helper installation, approval, workload launch or live queue needed. For the UI cases alone, use the pane test setup above and `node --test --test-name-pattern='shared queue' tests/test_panel.mjs`.
+**Try a fake queue** from this checkout in a Windows Hermes Python environment with a disposable `HERMES_HOME`: `python -B -X utf8 -m unittest -v tests.test_hermes.Hermes.test_observer_in_isolated_home`. It creates a private `LOCALAPPDATA`, holds a synthetic ticket open, calls all six observation tools and the history tool through Hermes and checks the registered Desktop RPC against up to 128 tickets. No helper installation, approval, workload launch or live queue needed. For the UI cases alone, use the pane test setup above and `node --test --test-name-pattern='shared queue' tests/test_panel.mjs`.
 
 ### What did we observe over time? · optional local history
 
@@ -53,7 +78,7 @@ Each eligible observation contributes one read: `overview`, `workloads`, `blocke
 
 - `status` is `disabled`, `empty` (no retained observations in this window), `ok` or `unavailable` (e.g. policy, storage or lock failure). An empty history does **not** mean an idle machine.
 - `totals` reports reads, oldest/newest sample times in Unix seconds, distinct `sampled_slots` and measurement counts. `operations` breaks out read counts and mean/maximum latency in milliseconds. Latency covers the observation, including intentional waiting, not history storage or end-to-end model time. A wait uses its returned sample, not a later, discarded scan.
-- In `totals` and each bucket, `dashboard_reads` counts Shared queue refreshes and `tool_reads` counts the five observation tools. They add up to `reads`. A spike in refreshes doesn’t mean more jobs ran.
+- In `totals` and each bucket, `dashboard_reads` counts Shared queue refreshes and `tool_reads` counts the six observation tools across five operation types (`compare` counts under `capacity`). They add up to `reads`. A spike in refreshes doesn’t mean more jobs ran.
 - `max_busy` and `max_waiting` use only complete queue counts (`occupancy_samples`). `partial` and `unknown` count incomplete reads separately. Maximum observed running and waiting ages in seconds use all readable rows, even off-page or on partial scans. They are **not** completion times, final durations or counts of distinct jobs.
 - Only capacity and dashboard reads provide Windows resources. RAM and commit show minimum available bytes. CPU and GPU means and peaks use measured samples only. In `totals` and each bucket, check `gpu_samples` alongside `mean_gpu_percent` and `max_gpu_percent`: with readings of 0%, `null` and 80%, the count is 2, the mean 40% and the peak 80%. With no samples both percentages are `null`. Each measurement has equal weight, regardless of the interval between reads. This is not continuous monitoring.
 - `buckets` lists at most 13 nonempty intervals in time order. Starts are UTC Unix seconds aligned to `bucket_seconds`; the first and last intervals may be partial. Missing intervals are omitted, never filled or extrapolated. Storage combines reads per operation per 15-minute UTC slot (at most 17,286 rows including both edges). A row counts only if **all** its samples are in the requested window, endpoints inclusive. A mixed boundary row is omitted rather than estimated, so up to 15 minutes can be lost at the edge. Enabled reads and writes prune rows with any sample older than 30 days. If the clock moves backward, queries hide rows with future samples. The next successful observation write discards slots that still start in the future.
