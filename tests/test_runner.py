@@ -581,6 +581,56 @@ while time.monotonic()<end:
         runner.authorize(self.job, self.root, 10)
         self.assertEqual(runner.status(self.job)["state"], "starting")
 
+    def test_status_cannot_claim_the_supervisors_startup_byte(self):
+        import _winapi
+        import msvcrt
+        from unittest.mock import patch
+
+        from switchyard import panel, runner
+
+        job = self.path / ("a" * 32)
+        job.mkdir()
+        runner.publish(job / "session.json", {"session": "one"})
+        runner.authorize(job, self.root, 10)
+        lock = msvcrt.locking
+        with (job / "owner").open("x+b") as owner:
+            # Creation and the supervisor's one nonblocking lock are separate.
+            # If a reader takes that byte, run the supervisor step before the
+            # reader closes its handle, not after the conflict has disappeared.
+            def interleave(fd, mode, count):
+                lock(fd, mode, count)
+                lock(owner.fileno(), msvcrt.LK_NBLCK, 1)
+
+            with patch.object(msvcrt, "locking", side_effect=interleave) as probe:
+                self.assertEqual(runner.status(job)["state"], "cleanup_unverified")
+                self.assertEqual(
+                    panel.page(self.path, "one")["jobs"][0]["state"],
+                    "cleanup_unverified",
+                )
+                probe.assert_not_called()
+                lock(owner.fileno(), msvcrt.LK_NBLCK, 1)
+                for path in (job, Path(_winapi.GetShortPathName(str(job)))):
+                    self.assertEqual(runner.status(path)["state"], "running")
+                (job / "cancel").touch()
+                self.assertEqual(runner.status(job)["state"], "stopping")
+                probe.assert_not_called()
+        self.assertEqual(runner.status(job)["state"], "cleanup_unverified")
+        runner.publish(job / "result.json", {"state": "timed_out", "tree_empty": True})
+        self.assertEqual(runner.status(job), {"state": "timed_out", "tree_empty": True})
+
+    def test_invalid_owner_is_not_startup_or_a_running_lease(self):
+        from switchyard import runner
+
+        runner.authorize(self.job, self.root, 10)
+        owner = self.job / "owner"
+        owner.write_bytes(b"invalid")
+        self.assertEqual(runner.status(self.job)["state"], "cleanup_unverified")
+        owner.write_bytes(b"")
+        (self.path / "linked").hardlink_to(owner)
+        with self.assertRaises(ValueError):
+            runner.lease_held(self.job)
+        self.assertEqual(runner.status(self.job)["state"], "cleanup_unverified")
+
     def test_supervisor_loss_is_not_a_completed_run(self):
         import psutil
 

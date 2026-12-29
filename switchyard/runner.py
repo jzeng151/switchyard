@@ -204,14 +204,14 @@ def publish(path, data, *, durable=True):
 
 
 def lease_held(job):
-    import msvcrt
+    # Never take the startup byte, even briefly: the supervisor creates the
+    # owner file before making its single nonblocking claim. The native reader
+    # checks the final handle name, so expand short directory names first.
+    import _winapi
 
-    with (job / "owner").open("r+b") as f:
-        try:
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-        except PermissionError:
-            return True
-        return False
+    from . import queue_windows
+
+    return queue_windows.lease_held(Path(_winapi.GetLongPathName(str(job))) / "owner")
 
 
 def read_metadata(path):
@@ -237,10 +237,7 @@ def status(job):
         return json.loads((job / "result.json").read_text(encoding="utf8"))
     state = "cleanup_unverified"
     try:
-        if lease_held(job):
-            state = "stopping" if (job / "cancel").exists() else "running"
-        elif (job / "result.json").is_file():
-            return json.loads((job / "result.json").read_text(encoding="utf8"))
+        held = lease_held(job)
     except FileNotFoundError:
         # The job directory predates the human decision. Only a fresh grant
         # buys startup time, and never after an owner has lost its lease.
@@ -249,6 +246,13 @@ def status(job):
                 state = "starting"
         except (OSError, ValueError, RecursionError):
             pass
+    except (OSError, ValueError):
+        pass  # An unreadable or invalid owner cannot establish a live lease.
+    else:
+        if held:
+            state = "stopping" if (job / "cancel").exists() else "running"
+        elif (job / "result.json").is_file():
+            return json.loads((job / "result.json").read_text(encoding="utf8"))
     try:
         live = json.loads((job / "live.json").read_text(encoding="utf8"))
     except (OSError, ValueError):
