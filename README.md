@@ -2,7 +2,7 @@
 
 Run checks in **trusted local worktrees** from one Windows Hermes profile. Each run needs your approval. This development build is not a queue. Run the isolated test below before considering a pilot. It does not install anything into your profile. Do not point it at untrusted code: all recipes execute project code under your Windows account. Job Objects manage lifetime, not security isolation.
 
-For the separate [0.7.0 scheduling pilot](queue_lab/README.md#interactive-scheduling-pilot-070), try multiple checks on generated projects in a disposable Windows console. The pilot does not queue commands from the installed plugin.
+For the separate [scheduling pilot](queue_lab/README.md#interactive-scheduling-pilot-070), try multiple checks on generated projects in a disposable Windows console. The [0.8.0 headroom option](queue_lab/README.md#resource-aware-admission-080) can hold new requests when CPU or RAM is under pressure. Neither mode queues commands from the installed plugin.
 
 ## Try it without enabling it
 

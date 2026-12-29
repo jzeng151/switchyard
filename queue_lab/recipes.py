@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 
+from .admission import Headroom
 from .coordinator import HERE, Queue, Result, Running, _launch_worker, native
 from .shared import Client, SharedQueue, _Broker
 
@@ -39,6 +40,8 @@ class _RecipeBroker(_Broker):
             decision = job.workspace / "decision"
             if op == "status":
                 row = super()._ticket(op, job)
+                if row["state"] == "queued" and self.queue.headroom is not None:
+                    row["admission"] = self.queue.admission_hint(job)
                 if row["state"] == "running":
                     if self.queue._active[job].reason:
                         row["state"] = "stopping"
@@ -125,6 +128,37 @@ class _Check(Running):
 
 
 class _RecipeQueue(Queue):
+    headroom = None
+
+    def admission_hint(self, job):
+        if super()._next() is not job:
+            return "waiting_turn"
+        return self.headroom.limit(job.submitted)[1]
+
+    def _next(self):
+        job = super()._next()
+        if job is None or job in self._drained or self.headroom is None:
+            return job
+        if self.headroom.permits(job.submitted, len(self._active)):
+            return job
+
+    def _start(self, job):
+        # This transient queue has no journal. Recheck and consume the sample
+        # under the selection lock so it cannot authorize a second dispatcher.
+        if self.headroom is None:
+            return super()._start(job)
+        with self._changed:
+            if self._next() is job:
+                self.headroom.consumed()
+                super()._start(job)
+
+    def __exit__(self, *exc):
+        try:
+            super().__exit__(*exc)
+        finally:
+            if self.headroom is not None:
+                self.headroom.close()
+
     def _stop_active(self, job):
         # A dispatcher can exit without resolving a live descendant. Only
         # a confirmed result or a definitive non-launch closes the stop path.
@@ -245,11 +279,19 @@ class RecipeHost(SharedQueue):
     _queue_type = _RecipeQueue
     _broker_type = _RecipeBroker
 
-    def __init__(self, *, vitest=False):
+    def __init__(self, *, vitest=False, adaptive=False):
         super().__init__()
+        if type(adaptive) is not bool:
+            raise ValueError("Use adaptive=True to enable headroom checks")
+        self.adaptive = adaptive
         if type(vitest) is not bool:
             raise ValueError("Use vitest=True to enable offline Vitest setup")
         self.vitest = vitest
+
+    def stop(self):
+        """Close this lab to new work and request cancellation before joining clients."""
+        if self._broker is not None:
+            self._broker.queue._request_stop()
 
     def __enter__(self):
         super().__enter__()
@@ -278,6 +320,9 @@ class RecipeHost(SharedQueue):
                 "slow": ("unittest",),
                 "web": _web(self.projects / "web", self.vitest),
             }
+            if self.adaptive:
+                with queue._changed:
+                    queue.headroom = Headroom(queue._changed)
             return self
         except BaseException:
             super().__exit__(*sys.exc_info())

@@ -23,6 +23,33 @@ Try these **one at a time**:
 
 **Sharing:** The CLI owns one `RecipeHost` and one client. For multiple trusted participants, create one `RecipeHost()` in a parent process and pass a separate `host.client()` to each participant's `queue_lab.pilot.run_console(client)` with its own terminal. Keep the parent context open until all clients are done. Each console knows only the names submitted there; repeat the exact `submit` with the original client handle on the same host to recover a ticket after a lost reply. Leaving an embedded console does not stop the host. A separate CLI invocation has separate projects and cannot recover earlier work. Never print, persist or share handles between owners. The local broker is for trusted processes only. The host alone admits work; no approval is carried to a new run. See below for revalidation, mutable source and failure limits.
 
+## Resource-aware admission (0.8.0)
+
+Run `python -B -X utf8 -m queue_lab.pilot --disposable --adaptive` with the same prerequisites and `psutil`, or create `RecipeHost(adaptive=True)`. Without that flag the pilot keeps its fixed two slots and does not sample the machine.
+
+The host picks the oldest eligible request as before. Queued `status` and `jobs` show `waiting_turn` when the project, occupied slots or queue order prevent selection. For the selected request the host samples system CPU over 100 ms and reads available physical RAM. These are experimental thresholds for the small generated checks, not workload predictions:
+
+| Headroom | Condition, in priority order | Limit on occupied slots for new admissions |
+| --- | --- | --- |
+| `sampling` or `unknown` | No fresh sample, invalid reading or unavailable sensor | 0 |
+| `pressure` | CPU at least 95% or less than 2 GiB available | 0 |
+| `one_slot` | CPU at least 80% or less than 4 GiB available | 1 |
+| `two_slots` | Otherwise | 2 |
+
+A sample must start at or after submission and be at most one second old. Each new dispatcher consumes a separate sample. The sampler waits at least 400 ms between readings and runs outside the queue locks. A request can remain queued indefinitely under pressure or if `psutil` is missing. Use `stop NAME` or quit; no automatic fallback to fixed mode. Recovery can bring up a **new prompt**, not an automatic approval. `jobs` does not trigger a sample or reveal other owners' tickets.
+
+The limit applies when reserving a slot, not during review or execution. A change in load does not revoke a slot, suspend a worker, extend a deadline or prevent cancellation. Approval still requires the existing checks before execution. Samples are not stored on disk. The pilot cannot reserve system memory or control other processes.
+
+### Compare direct, fixed and adaptive runs
+
+From a trusted checkout with the same dedicated scratch directory, run `python -B -X utf8 -m queue_lab.benchmark --disposable --rounds 3`. Unlike the console, **this runs code with scripted decisions on generated projects only**. It accepts no custom commands or projects, needs no Vitest install and doesn't contact a live queue. Use one to five rounds (default one); the first mode rotates each round. Run without competing benchmarks.
+
+Each mode submits a Python unittest and npm test concurrently, then runs a separate cancellation trial. Adaptive admission can serialize the two checks. `direct` runs the generated commands in Windows Job Objects without queuing or Hermes. `fixed` and `adaptive` each use a fresh host, one dispatcher per check, and an immediate scripted `once` only for an exact matching prompt. That comparison includes dispatcher startup, approval handling and result collection. It does not time a human or measure the cost of the admission policy alone.
+
+The `trials` JSON reports milliseconds. `first_feedback_ms` and `batch_ms` measure from batch submission until the caller sees the first and last terminal results. Host setup and teardown are excluded. `overhead_ms` is the signed difference from that round's direct batch. `cancellation_ms` starts at Stop after observing the slow check's live child and ends after checking its terminal state and that same child's exit. Compare successful trials only: require zero `errors`, `tree_empty: true`, a measured cancellation and exit code 0. A failed check or an aborted trial stops the comparison with exit 1. A false cleanup flag can mean missing proof; don't treat it as proof of a surviving process. The generated workload tests behavior, not throughput on a real project.
+
+Interrupting a batch closes admission and requests cancellation before joining the benchmark clients. `host.stop()` does this for an embedded recipe lab too. It's a one-way stop for that host; still exit its context to drain and remove projects. A decision already accepted may have started work. If a sensor stays stuck for more than two seconds during shutdown, the lab reports a sampler error after attempting workload cleanup. The sampler thread may remain until the sensor returns.
+
 ## Real recipes in disposable projects (opt in)
 
 `RecipeHost` is a separate, transient lab mode. It uses the same two-slot scheduler, worktree ordering, broker, request IDs and Windows process containment as the fixtures. Each slot starts an isolated CLI process that loads the Switchyard plugin from this checkout. Nothing is installed into Hermes. There is no connection to the live queue or your existing projects. Use trusted local scratch only: a Job Object controls lifetime, not access to your account.
