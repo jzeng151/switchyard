@@ -274,9 +274,7 @@ def _local_chat(call):
     )
 
 
-@plugin.tool
-def switchyard_direct(call: ToolCall):
-    """Read this profile's opt-in resource totals for direct Switchyard checks and explicitly wrapped terminal workloads. Does not inspect other processes, start work or provide job controls."""
+def _direct_report(call, selection=None):
     try:
         require_local(call.services)
         session = call.session_id
@@ -286,6 +284,13 @@ def switchyard_direct(call: ToolCall):
             return {"status": "unavailable"}
         from . import direct, direct_view
 
+        if selection is not None:
+            try:
+                direct.check_kind(*selection)
+            except ValueError:
+                return {
+                    "error": "Choose a Switchyard recipe or a terminal workload kind for the selected source."
+                }
         folder = call.services.data_dir
 
         def stopped():
@@ -297,11 +302,29 @@ def switchyard_direct(call: ToolCall):
             )
 
         view = direct.observe(folder, call.services.policy, stopped=stopped)
+        if selection is None:
+            result = direct_view.summarize(view)
+        else:
+            from .prediction import predict
+
+            result = predict(view, *selection)
         if stopped() or not _local_chat(call):
             return {"error": "Direct activity read interrupted"}
-        return direct_view.summarize(view)
+        return result
     except Exception:
         return {"status": "unavailable"}
+
+
+@plugin.tool
+def switchyard_direct(call: ToolCall):
+    """Read this profile's opt-in resource totals for direct Switchyard checks and explicitly wrapped terminal workloads. Does not inspect other processes, start work or provide job controls."""
+    return _direct_report(call)
+
+
+@plugin.tool
+def switchyard_predict(call: ToolCall, source: str, kind: str):
+    """Estimate workload resource ranges from this profile's opted-in successes. Use source switchyard with kind unittest, npm-test, npm-build, vitest or playwright; or terminal with test, build, browser, install, render or other. Read-only, not approval or a reservation."""
+    return _direct_report(call, (source, kind))
 
 
 @plugin.tool

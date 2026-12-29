@@ -25,7 +25,8 @@ _KINDS = {
 _FINAL = ("succeeded", "failed", "cancelled", "timed_out", "cleanup_unverified")
 _TOKEN = re.compile(r"[0-9a-f]{32}")
 _MAX_ROWS = 1024
-_RETENTION = 30 * 86400
+WINDOW_DAYS = 30
+_RETENTION = WINDOW_DAYS * 86400
 
 
 def _directory(path):
@@ -155,7 +156,7 @@ def _number(value, maximum, *, integer=False):
         raise ValueError
 
 
-def _check_kind(source, kind):
+def check_kind(source, kind):
     if (
         type(source) is not str
         or type(kind) is not str
@@ -175,7 +176,7 @@ def _row(
     total_processes=None,
     peak_commit_bytes=None,
 ):
-    _check_kind(source, kind)
+    check_kind(source, kind)
     if type(state) is not str or state not in ("running", *_FINAL):
         raise ValueError
     latest = time.time() + 120
@@ -275,7 +276,7 @@ def begin(data: Path, source: str, kind: str, *, expected=None) -> Writer | None
     with _writing(data / "direct", expected) as series:
         if not series:
             return None
-        _check_kind(source, kind)
+        check_kind(source, kind)
         folder = series / secrets.token_hex(16)
         folder.mkdir()
         try:

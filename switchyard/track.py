@@ -160,19 +160,43 @@ def run(data, kind, argv):
         signal.signal(signal.SIGINT, previous)
 
 
+def forecast(data, kind):
+    if __package__:
+        from .prediction import predict
+    else:
+        from prediction import predict
+
+    class Operator:
+        # Local CLI, not an SDK call. Restrict reads to this profile's store.
+        @staticmethod
+        def check_read(path):
+            return path != data and not path.is_relative_to(data / "direct")
+
+    return predict(direct.observe(data, Operator), "terminal", kind)
+
+
 def main(args):
     if direct is None:
         return refuse("Switchyard requires the native Windows tracker.")
-    if args not in (["enable"], ["disable"], ["status"]) and not (
-        len(args) >= 5
-        and args[:2] == ["run", "--kind"]
+    predicting = (
+        len(args) == 3
+        and args[:2] == ["predict", "--kind"]
         and args[2] in direct.TERMINAL_KINDS
-        and args[3] == "--"
-        and args[4]
-        and Path(args[4]).suffix.lower() in ("", ".exe")
+    )
+    if (
+        not predicting
+        and args not in (["enable"], ["disable"], ["status"])
+        and not (
+            len(args) >= 5
+            and args[:2] == ["run", "--kind"]
+            and args[2] in direct.TERMINAL_KINDS
+            and args[3] == "--"
+            and args[4]
+            and Path(args[4]).suffix.lower() in ("", ".exe")
+        )
     ):
         return refuse(
-            "Usage: track.py enable | disable | status | run --kind KIND -- program.exe [args ...]",
+            "Usage: track.py enable | disable | status | predict --kind KIND | run --kind KIND -- program.exe [args ...]",
             2,
         )
     try:
@@ -182,7 +206,9 @@ def main(args):
     try:
         if args[0] == "run":
             return run(data, args[2], args[4:])
-        if args == ["status"]:
+        if predicting:
+            print(json.dumps(forecast(data, args[2]), allow_nan=False))
+        elif args == ["status"]:
             print(json.dumps({"enabled": direct.active(data)}))
         else:
             direct.set_enabled(data, args == ["enable"])
