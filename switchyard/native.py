@@ -176,12 +176,20 @@ class ProcessCreationError(OSError):
     """CreateProcessW explicitly failed, so there is no child to account for."""
 
 
-def launch(job, argv, cwd, out, err):
+def launch(job, argv, cwd, out, err, *, terminal=False):
     # Dedicated supervisor: only the listed handles cross into the child. The job
     # handle must never be inherited or kill-on-close will not be effective.
     with ExitStack() as stack:
-        null = stack.enter_context(open(os.devnull, "rb"))
-        files = (null.fileno(), out, err)
+        if terminal:
+            # Duplicate rather than changing the parent's standard handles.
+            files = []
+            for fd in (0, out, err):
+                duplicate = os.dup(fd)
+                stack.callback(os.close, duplicate)
+                files.append(duplicate)
+        else:
+            null = stack.enter_context(open(os.devnull, "rb"))
+            files = (null.fileno(), out, err)
         for fd in files:
             os.set_inheritable(fd, True)
             stack.callback(os.set_inheritable, fd, False)
@@ -202,7 +210,9 @@ def launch(job, argv, cwd, out, err):
             stderr=handles[2],
             attributes=c.addressof(attrs),
         )
-        info = Info()
+        if terminal:
+            # Same console and unmodified parent environment, including stdin.
+            return _spawn(argv, cwd, si, EXTENDED_STARTUPINFO_PRESENT, None)
         keep = {
             "SYSTEMROOT",
             "SYSTEMDRIVE",
@@ -225,21 +235,26 @@ def launch(job, argv, cwd, out, err):
         flags = (
             EXTENDED_STARTUPINFO_PRESENT | subprocess.CREATE_NO_WINDOW | 0x400
         )  # UNICODE_ENVIRONMENT
-        if not create(
-            argv[0],
-            c.create_unicode_buffer(subprocess.list2cmdline(argv)),
-            None,
-            None,
-            True,
-            flags,
-            c.create_unicode_buffer(block),
-            str(cwd),
-            c.byref(si),
-            c.byref(info),
-        ):
-            raise ProcessCreationError(c.get_last_error(), "CreateProcessW failed")
-        close(info.thread)
-        return info.process
+        return _spawn(argv, cwd, si, flags, c.create_unicode_buffer(block))
+
+
+def _spawn(argv, cwd, si, flags, environment):
+    info = Info()
+    if not create(
+        argv[0],
+        c.create_unicode_buffer(subprocess.list2cmdline(argv)),
+        None,
+        None,
+        True,
+        flags,
+        environment,
+        str(cwd),
+        c.byref(si),
+        c.byref(info),
+    ):
+        raise ProcessCreationError(c.get_last_error(), "CreateProcessW failed")
+    close(info.thread)
+    return info.process
 
 
 def poll(process, ms):

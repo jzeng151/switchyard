@@ -260,6 +260,50 @@ def _observe(call, operation="overview", **options):
     return result
 
 
+def _local_chat(call):
+    # A local terminal may also serve messaging platforms. Use host-bound
+    # session facts, not a model argument or the spelling of a chat ID.
+    context = call.session
+    local = ("local", "cli", "tui", "desktop")
+    return (
+        context.session_id == call.session_id
+        and context.platform in local
+        and context.surface in local
+        and context.origin is None
+        and context.cron is None
+    )
+
+
+@plugin.tool
+def switchyard_direct(call: ToolCall):
+    """Read this profile's opt-in resource totals for direct Switchyard checks and explicitly wrapped terminal workloads. Does not inspect other processes, start work or provide job controls."""
+    try:
+        require_local(call.services)
+        session = call.session_id
+        if not isinstance(session, str) or not session.strip() or call.interrupted:
+            return {"error": "No active session"}
+        if not _local_chat(call):
+            return {"status": "unavailable"}
+        from . import direct, direct_view
+
+        folder = call.services.data_dir
+
+        def stopped():
+            return (
+                call.interrupted
+                or call.session_id != session
+                or call.services.data_dir != folder
+                or call.services.host_settings.get("terminal.backend") != "local"
+            )
+
+        view = direct.observe(folder, call.services.policy, stopped=stopped)
+        if stopped() or not _local_chat(call):
+            return {"error": "Direct activity read interrupted"}
+        return direct_view.summarize(view)
+    except Exception:
+        return {"status": "unavailable"}
+
+
 @plugin.tool
 def switchyard_overview(call: ToolCall):
     """Read shared Windows heavy-queue occupancy. Free slots are not permission to run."""
