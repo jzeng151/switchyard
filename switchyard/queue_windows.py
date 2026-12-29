@@ -181,13 +181,15 @@ def lease_held(path):
     return not ok
 
 
-def read(path):
+def read(path, *, max_bytes=16384):
+    if type(max_bytes) is not int or not 0 <= max_bytes <= 2 * 1024 * 1024:
+        raise ValueError
     fd = _open_reader(path)
     try:
         info = os.fstat(fd)
-        if not regular(info):
+        if not regular(info) or info.st_size > max_bytes:
             raise ValueError
-        data = os.read(fd, 16385)
+        data = os.read(fd, max_bytes + 1)
     finally:
         os.close(fd)
     # A delete-pending file may only disappear when our shared handle closes.
@@ -197,7 +199,7 @@ def read(path):
         or not os.path.samestat(info, after)
         or info.st_size != len(data)
         or after.st_size != len(data)
-        or len(data) > 16384
+        or len(data) > max_bytes
     ):
         raise ValueError
     return data

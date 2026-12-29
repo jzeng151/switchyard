@@ -1,16 +1,16 @@
 name: switchyard
-version: 0.6.0
-description: Observe the shared Windows queue with optional anonymous history, check readiness and possible duplicates, run approved checks and inspect this chat’s jobs and logs in Desktop.
+version: 0.6.1
+description: Compare capacity, estimate direct checks from this chat’s timings, inspect legacy queue tickets and run approved Windows checks.
 author: Switchyard contributors
 kind: standalone
 requires_hermes: ">=1.1.0"
-provides_tools: [switchyard_blockers, switchyard_cancel, switchyard_capacity, switchyard_check, switchyard_compare, switchyard_duplicates, switchyard_history, switchyard_logs, switchyard_overview, switchyard_projects, switchyard_run, switchyard_status, switchyard_wait, switchyard_workloads]
+provides_tools: [switchyard_blockers, switchyard_cancel, switchyard_capacity, switchyard_check, switchyard_compare, switchyard_duplicates, switchyard_estimate, switchyard_history, switchyard_logs, switchyard_overview, switchyard_projects, switchyard_run, switchyard_status, switchyard_wait, switchyard_workloads]
 provides_hooks: [agent_loop_stopped, on_session_end, on_session_finalize, post_approval_response, pre_tool_call]
 config_schema:
   history_enabled:
     type: bool
     default: false
-    description: Keep anonymous queue and resource samples and dashboard/tool read counts locally for up to 30 days. No job details or labels.
+    description: Keep anonymous observation counts and resource samples for up to 30 days. Allow on-demand timing estimates from this chat’s existing results without adding them to history.
   projects:
     type: list
     description: Trusted entries with name, path and recipes. Omit for single-project mode. An empty list disables runs.

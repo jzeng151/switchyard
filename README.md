@@ -23,6 +23,27 @@ For only the end-to-end Hermes exercise: `python -B -X utf8 -m unittest tests.te
 
 These checks do not test live Desktop approval cards or notification delivery. Use the manual pilot below for those.
 
+## How long might another check take?
+
+With [local history](#what-did-we-observe-over-time--optional-local-history) enabled, call `switchyard_estimate()` for a single project or `switchyard_estimate(project="web", recipe="vitest")` for a registry entry. It reads existing results in **this chat only**, including eligible runs saved before opt-in. It never requests approval, launches a check or adds data to the history database.
+
+An estimate needs at least **three comparable successes** in the past 30 days. `samples` is the count used. For each range, `min`, `median` and `max` are observed seconds, not confidence limits. A future run can fall outside them. Failed, cancelled or timed-out checks aren't in these ranges, so don't use them to choose a hard timeout.
+
+| Field | Interval |
+|---|---|
+| `startup_wait_s` | Approval sampling begins → Windows launch attempt. Includes input inspection and supervisor startup, not time spent deciding. |
+| `execution_s` | Monotonic time from the launch attempt through process-tree cleanup, before final log and input checks. |
+| `total_s` | Startup plus execution **for each run**, then summarized. Excludes delivery of the final response. |
+| `queue_wait` | `not_applicable`: `switchyard_run` starts directly. No ticket age or free-slot count is used to predict a wait. |
+
+`estimated` includes all three ranges. `insufficient_history` or `incomplete` returns `null` ranges: either too few runs matched or the evidence could not be checked completely. `disabled` means history is off. For a selection error, use `switchyard_check` first. Do not run extra checks just to populate an estimate.
+
+The scan considers approvals from the past 30 days, up to 1,024 job-directory entries, 1,024 content reads and 8 MiB of job data. This includes a one-byte overflow check per record and one read of one byte per lease probe. The scan checks file presence first, so a denial or unclaimed approval uses no content reads. Metadata is capped at 16 KiB per file and results at 2 MiB. A duplicate execution interval, a limit reached before finishing, or unreadable evidence can make the scan incomplete. A verified success needs complete output, no terminated leftovers, an empty process tree and consistent clocks. Startup must fit the 60-second approval window; wall-clock and monotonic execution durations must agree within 0.25 seconds.
+
+Checks must match the current worktree, selected recipe and timeout, recipe evidence and sampled inputs at approval, launch and completion. Restoring the sampled files can restore a match. Input sampling is a single pass, not an atomic snapshot: files can change during a read. Changes outside its scope, dependency updates, caching and background load may change the timing. The reader checks ownership before opening a result, which can contain log tails. No logs, paths, job IDs or source fingerprints appear in the reply.
+
+Older single-project records without a project label stay separate from named projects. A denial without a launch doesn't count. If an older run has no recipe label and its approval is still in the window, Switchyard won't guess which recipe ran or report a range for a single-project selection. A missing grant alongside execution evidence, or an abandoned claim without a result, makes coverage incomplete. A running job with a verified lease is simply not finished yet. These checks can't detect a job folder removed altogether.
+
 ## Which machine has room?
 
 Ask `switchyard_compare()` for Windows queue and resource measurements alongside the last **operator-imported** CachyMain sample. The tool takes no arguments. It never opens SSH, sends code, starts jobs or reserves a machine. It uses one Windows capacity read, recorded as `capacity` if local history is on. Peer data does not enter history.
@@ -50,7 +71,7 @@ The importer validates a maximum of 1 KiB and replaces only `plugin-data/switchy
 
 ## Is the shared Windows queue busy?
 
-Ask “What’s running, and why might my check be waiting?” These read-only tools observe the **separate `heavy.sh` queue**, not all processes or Switchyard’s own runs. They don’t start the helper, reserve a slot, request approval or change how `switchyard_run` works.
+These tools observe only **legacy `heavy.sh` queue tickets**. Direct commands and Switchyard’s own runs don't create tickets. If the helper is disabled, even a healthy-looking empty directory tells you nothing about actual load. Use Windows resource readings instead. The tools don’t start the helper, reserve a slot, request approval or change how `switchyard_run` works.
 
 1. `switchyard_overview()` returns `health`, sample time, `busy`, `free`, `waiting` and a `token`. **Free means unoccupied, not permission to run.** Four is this helper’s ceiling, not a promise of four simultaneous jobs.
 2. `switchyard_workloads(state="waiting", project="web", limit=10)` shows elapsed seconds and opaque IDs. Omit either filter or both; state is `running` or `waiting`. `switchyard_blockers(project="web")` focuses on waiters. Both default to 20 rows (1–50); `limited` means more matched. Counts always cover the whole queue.
@@ -93,6 +114,8 @@ Each enabled access checks local file policy and uses a short SQLite transaction
 To stop collection and queries, use `hermes config set plugins.entries.switchyard.settings.history_enabled false` in that profile. There is no pruning while disabled or idle; expiry is enforced on the next enabled access. To remove history, stop all Hermes processes using that profile, verify the file is the Switchyard history database and remove **only** `plugin-data/switchyard/history.sqlite3` under its `HERMES_HOME`. Do not remove the neighboring `jobs` directory. Re-enabling after removal starts empty.
 
 ## What it does
+
+Keep the profile’s `plugin-data/switchyard/jobs` on direct local storage. A junction can prevent verification of an active job, so Desktop may show `cleanup_unverified` and hide Cancel. Use `switchyard_cancel(job_id)` in the owning chat and verify the final status. Don't move an active job.
 
 `switchyard_run` has no command parameter. It accepts only the projects and recipes you configure. It requests a fresh decision identifying the full interpreter, flags, worktree and limit. The default recipe is `python -I -B -X utf8 -m unittest discover -s tests`. Use an ordinary project whose tests can run with this isolated interpreter; it does not activate project virtual environments or install dependencies. Non-local backends and missing terminal grants are refused. The plugin expects an interactive approval-capable surface with an actual approval event. If the host silently skips approvals it will not authorize test execution. Choose **once** when prompted; any remembered approval is specific to that single submission.
 

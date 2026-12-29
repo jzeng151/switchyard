@@ -356,6 +356,52 @@ def switchyard_check(
 
 
 @plugin.tool
+def switchyard_estimate(
+    call: ToolCall, project: str | None = None, recipe: str | None = None
+):
+    """Estimate post-approval startup and execution seconds from this chat's comparable successful Windows checks. Requires history. Not queue time or a deadline. Use both registry names or neither in single-project mode."""
+    from . import estimates, history
+
+    try:
+        session = call.session_id
+        if not isinstance(session, str) or not session.strip() or call.interrupted:
+            return {"error": "No active session"}
+        require_local(call.services)
+        if not history.recording_enabled(call.services):
+            return {"status": "disabled"}
+        selected = preflight(call, project, recipe, advisory=True)
+        folder = jobs(call.services)
+
+        def stopped():
+            return (
+                call.interrupted
+                or call.session_id != session
+                or jobs(call.services) != folder
+                or not history.recording_enabled(call.services)
+            )
+
+        from . import timing_evidence
+
+        pairs, limited = timing_evidence.collect(
+            folder, session, project, selected, call.services.policy, stopped=stopped
+        )
+        if preflight(call, project, recipe, advisory=True) != selected or stopped():
+            return {"error": "Selection changed; check again."}
+    except Exception:
+        return {
+            "error": "Cannot estimate this selection. Verify it with switchyard_check."
+        }
+    return {
+        "project": project,
+        "recipe": selected[2].name,
+        "window_days": 30,
+        "queue_wait": "not_applicable",
+        "advisory": "Matching Windows successes in this chat only. Wait begins at approval, not submission. Past times are not deadlines.",
+        **estimates.summarize(pairs, limited=limited),
+    }
+
+
+@plugin.tool
 def switchyard_duplicates(
     call: ToolCall, project: str | None = None, recipe: str | None = None
 ):
