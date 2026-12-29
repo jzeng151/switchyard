@@ -19,6 +19,8 @@ Repeat an identical submission to recover its ticket. Use a new name for a new r
 
 def _summary(name, row):
     text = f"{name}: {row['project']} / {row['fixture']} {row['state']}"
+    if "admission" in row:
+        text += f" (headroom: {row['admission']})"
     if row["state"] == "awaiting_approval":
         return f"{text}; use review {name}"
     if "finished" not in row:
@@ -145,10 +147,17 @@ def main(argv=None):
         action="store_true",
         help="create temporary projects for this session",
     )
-    parser.parse_args(argv)
+    parser.add_argument(
+        "--adaptive",
+        action="store_true",
+        help="limit new admissions by local CPU and available RAM",
+    )
+    args = parser.parse_args(argv)
     if not _console(sys.stdin) or not _console(sys.stdout):
         parser.error("Use an interactive terminal for input and output")
-    with RecipeHost() as host:
+    with RecipeHost(adaptive=args.adaptive) as host:
+        if args.adaptive:
+            print("Adaptive admission: queued checks wait for CPU and RAM headroom.")
         run_console(host.client())
 
 
