@@ -57,7 +57,9 @@ class _RecipeBroker(_Broker):
             state = self.queue.status(job)
             if state == "queued" and op == "approval":
                 return None
-            if state != "running" or self.queue._active[job].reason:
+            if state == "running" and self.queue._active[job].reason:
+                state = "stopping"
+            if state != "running":
                 raise RuntimeError(f"No pending approval: {state}")
             if decision.exists():
                 raise RuntimeError("Already decided")

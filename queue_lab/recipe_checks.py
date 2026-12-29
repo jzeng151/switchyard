@@ -2,6 +2,8 @@
 
 import _winapi
 import msvcrt
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from time import monotonic, sleep
@@ -318,3 +320,156 @@ class RecipeTests(unittest.TestCase):
                 owner.submit("api", "unittest", timeout=2, request_id="first"), first
             )
             self.assertEqual(owner.tickets(), [first])
+
+
+class PilotTests(unittest.TestCase):
+    def test_native_null_handles_do_not_start_a_host(self):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-X",
+                "utf8",
+                "-m",
+                "queue_lab.pilot",
+                "--disposable",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(b"interactive terminal", result.stderr)
+
+    def test_stop_during_review_and_wait_for_pending_prompt(self):
+        from queue_lab.pilot import run_console
+
+        with RecipeHost() as host:
+            client = host.client()
+            lines = []
+
+            def dialogue():
+                yield "submit a api unittest"
+                (ticket,) = client.tickets()
+                client.approval(ticket)
+                yield "wait a"
+                with self.subTest("prompt needs a decision"):
+                    self.assertIn("review a", lines[-1])
+                yield "review a"
+                answer = "once a " + lines[-1].split()[-1]
+                self.assertTrue(client.cancel(ticket))
+                yield answer
+                self.assertRegex(lines[-1], "stopping|cancelled")
+                yield "quit"
+
+            commands = dialogue()
+            run_console(client, read=lambda _: next(commands), write=lines.append)
+            self.assertEqual(client.wait(client.tickets()[0])["state"], "cancelled")
+            self.assertFalse(list(host.projects.rglob("grant.json")))
+
+    def test_console_requires_opt_in_and_visible_terminal(self):
+        from queue_lab import pilot
+
+        with (
+            patch.object(pilot, "RecipeHost") as host,
+            patch.object(pilot.sys, "stderr"),
+        ):
+            with self.assertRaises(SystemExit):
+                pilot.main([])
+            for keyboard, screen in [(False, True), (True, False)]:
+                with (
+                    patch.object(pilot.sys.stdin, "isatty", return_value=keyboard),
+                    patch.object(pilot.sys.stdout, "isatty", return_value=screen),
+                    self.assertRaises(SystemExit),
+                ):
+                    pilot.main(["--disposable"])
+            host.assert_not_called()
+
+    def test_two_owners_share_admission_not_approvals(self):
+        from queue_lab.pilot import run_console
+
+        with RecipeHost() as host:
+            first, other = host.client(), host.client()
+            held = first.submit("api", "unittest", request_id="test")
+            first.approval(held)
+            lines = []
+
+            def dialogue():
+                yield "submit test api unittest"
+                yield "review test"
+                self.assertIn("queued", lines[-1])
+                self.assertNotIn("Switchyard api / unittest:", "\n".join(lines))
+                yield "submit test slow unittest"
+                yield "jobs"
+                (ticket,) = other.tickets()
+                self.assertEqual(other.status(ticket)["project"], "api")
+                with self.assertRaises(ValueError):
+                    first.cancel(ticket)
+                first.decide(held, "deny")
+                self.assertEqual(first.wait(held)["state"], "denied")
+                other.approval(ticket)
+                yield "review test"
+                self.assertIn("Switchyard api / unittest:", "\n".join(lines))
+                yield "once test"
+                self.assertEqual(other.wait(ticket)["state"], "denied")
+                yield "submit test api unittest"
+                self.assertEqual(other.tickets(), [ticket])
+                yield "submit retry api unittest"
+                fresh = other.tickets()[-1]
+                other.approval(fresh)
+                yield "review retry"
+                yield "once retry " + lines[-1].split()[-1]
+                result = other.wait(fresh)
+                self.assertEqual(result["state"], "succeeded", result)
+                self.assertTrue(result["check"]["tree_empty"])
+                yield "wait retry"
+                delay = result["started"] - result["submitted"]
+                elapsed = result["check"]["metrics"]["elapsed_seconds"]
+                self.assertIn(f"queue={delay:.3f}s", lines[-1])
+                self.assertIn(f"execution={elapsed:.3f}s", lines[-1])
+                yield "review retry"
+                yield "quit"
+
+            commands = dialogue()
+            run_console(other, read=lambda _: next(commands), write=lines.append)
+            self.assertEqual(len(other.tickets()), 2)
+            self.assertEqual(len(list(host.projects.rglob("grant.json"))), 1)
+            for private in [held, "checkout total", "test_total.py"]:
+                self.assertNotIn(private, "\n".join(lines))
+
+    def test_cancel_and_disconnect_do_not_approve(self):
+        from queue_lab.pilot import run_console
+
+        with RecipeHost() as host:
+            client = host.client()
+            commands = iter(
+                [
+                    "submit bad ../api unittest",
+                    "submit x api unittest 16",
+                    "submit a api unittest",
+                    "submit b api unittest",
+                    "stop b",
+                    "wait b",
+                    "review a",
+                ]
+            )
+            lines = []
+
+            def read(_):
+                command = next(commands, None)
+                if command is None:
+                    raise EOFError
+                return command
+
+            run_console(client, read=read, write=lines.append)
+            a, b = client.tickets()
+            self.assertIsNone(client.wait(b)["started"])
+            cancelled = client.wait(b)
+            duration = cancelled["finished"] - cancelled["submitted"]
+            self.assertTrue(
+                any(f"queued_until_cancel={duration:.3f}s" in line for line in lines)
+            )
+            self.assertEqual(client.status(a)["state"], "awaiting_approval")
+            self.assertFalse(list(host.projects.rglob("grant.json")))
+        self.assertFalse(host.projects.exists())

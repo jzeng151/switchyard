@@ -10,6 +10,19 @@ python -B -m queue_lab.recovery_demo
 python -B -m unittest queue_lab.test_queue queue_lab.test_shared queue_lab.test_recovery queue_lab.test_submissions queue_lab.test_supervision -v
 ```
 
+## Interactive scheduling pilot (0.7.0)
+
+Use a native Windows terminal with the Hermes Python environment from the main README, Node with bundled npm, and `QUEUE_LAB_SCRATCH` set as above. Run `python -B -X utf8 -m queue_lab.pilot --disposable`. Redirected input or output is refused. This creates a new lab with generated projects, not a service, a plugin upgrade or a change to your usual commands. No dependencies are installed. Do not use untrusted scratch or let other users modify it.
+
+Try these **one at a time**:
+
+1. `submit first api unittest`, `submit second api unittest`, then `submit build web npm-build`. `jobs` shows this console's requests. The two different projects can hold slots together, but `second` waits for `first` to drain.
+2. `review second` while queued only reports its state. `review first` shows the actual Switchyard request once the slot is ready. Type the exact displayed `once` line for that request or type `deny`. Any other answer denies. The 60-second approval window starts when the worker publishes the prompt, not when you review it. A decision sent is not confirmation of execution.
+3. `wait first`, then `review second` and `review build` separately. `wait` reports the latest state after up to ten seconds and returns early for a decision or terminal result; `review` can wait up to 15 seconds for preparation. Neither a caller timeout nor a repeated submission approves anything. Use `jobs` to check again. A different submission needs a new name. Names are case-sensitive request IDs (1–128 ASCII letters, digits, `_`, `.`, `:` or `-`).
+4. To try cancellation, `submit tree slow unittest 15`, `review tree`, then `stop tree` and `wait tree`. A stop request is not proof of cleanup. Terminal `queue` measures submission to dispatcher start (including launch setup). A ticket cancelled before admission instead shows `queued_until_cancel`, measured until cancellation. `execution` is the supervisor's measured runtime, not approval time. `n/a` means no measurement. `quit`, EOF or Ctrl+C at a prompt closes the standalone host, cancels unfinished work and drains its trees.
+
+**Sharing:** The CLI owns one `RecipeHost` and one client. For multiple trusted participants, create one `RecipeHost()` in a parent process and pass a separate `host.client()` to each participant's `queue_lab.pilot.run_console(client)` with its own terminal. Keep the parent context open until all clients are done. Each console knows only the names submitted there; repeat the exact `submit` with the original client handle on the same host to recover a ticket after a lost reply. Leaving an embedded console does not stop the host. A separate CLI invocation has separate projects and cannot recover earlier work. Never print, persist or share handles between owners. The local broker is for trusted processes only. The host alone admits work; no approval is carried to a new run. See below for revalidation, mutable source and failure limits.
+
 ## Real recipes in disposable projects (opt in)
 
 `RecipeHost` is a separate, transient lab mode. It uses the same two-slot scheduler, worktree ordering, broker, request IDs and Windows process containment as the fixtures. Each slot starts an isolated CLI process that loads the Switchyard plugin from this checkout. Nothing is installed into Hermes. There is no connection to the live queue or your existing projects. Use trusted local scratch only: a Job Object controls lifetime, not access to your account.
