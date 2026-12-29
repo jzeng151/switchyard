@@ -1,4 +1,4 @@
-# Switchyard 1.1 · Windows runner
+# Switchyard 1.2 · Windows runner
 
 Run checks in **trusted local worktrees** from one Windows Hermes profile. Each run needs your approval. The runner starts checks directly. It does not queue or transfer them. Run the isolated test below before considering a pilot. It does not install anything into your profile. Do not point it at untrusted code: all recipes execute project code under your Windows account. Job Objects manage lifetime, not security isolation.
 
@@ -49,6 +49,22 @@ Use a full, direct profile path on a fixed Windows drive, not a junction or shor
 - **Terminal:** Explicitly wrap a trusted, finite Windows executable, not a daemon or a batch file. The kind is your label: `test`, `build`, `browser`, `install`, `render` or `other`. The operator runs the command directly with their own permissions. This is not a sandbox or a way to approve an agent action. Wrap a workload once; nesting wrappers can count an overlapping tree more than once.
 - **Visibility:** Only a local Hermes session (CLI, TUI or Desktop with a local Windows terminal) can request this report. Messaging sessions, cron jobs and missing session context do not qualify. The local profile shares counts by source, kind and state across its chats. `running` is the observed count, not all work on the machine. A disabled or unavailable view gives no count. `limited` means evidence is incomplete. The view never grants control over a job. No commands, paths, logs, PIDs, job IDs or chat names are stored in these measurements. Even a single workload can be inferred from its group, so enable only in a trusted profile.
 - **Measures:** Elapsed seconds sum individual durations, including overlaps. CPU seconds count processor time across the tree, not a CPU percentage. The largest individual peak is committed memory, not physical RAM, current consumption or a simultaneous peak across jobs. Process counts include descendants, not just currently active processes. Check each sample count; unavailable counters aren't measured zeros. The window is up to 30 days, not continuous monitoring.
+
+## What might the next workload need?
+
+Ask for `switchyard_predict(source="switchyard", kind="vitest")` or `switchyard_predict(source="terminal", kind="build")`. Both fields are required. Use a Switchyard recipe (`unittest`, `npm-test`, `npm-build`, `vitest`, `playwright`) or a terminal label from the list above, respectively. For the same terminal prediction in a local shell:
+
+```powershell
+python -I -B switchyard/track.py predict --kind build
+```
+
+This reads only the current direct tracking series, including its existing 1.1 measurements. It does not enable tracking, inspect job results, start anything, reserve capacity or add a history observation. The same profile, local session and scan limits as `switchyard_direct()` apply. CLI users need the same explicit `HERMES_HOME` as for tracking. Read the JSON `status`, not just the command's exit code.
+
+- **`estimated`:** Minimum, median and maximum over at least three successful measurements of that source and kind, completed in the past 30 days. `samples` counts eligible successes. `excluded` counts other observed outcomes by state; failed, timed-out, cancelled, running, abandoned and unverified work do not contribute. An expensive failure can therefore make these ranges optimistic.
+- **`partial`:** A counter is missing from one or more eligible successes. Its range is `null` even if three other successes measured it. `coverage` shows how many supplied each metric. A measured zero still counts.
+- **`insufficient_history` or `incomplete`:** No ranges. The first means fewer than three successes. The second means a limited scan or an invalid matching success interval. Execution needs distinct, ordered timestamps, no future finish, and at least one nanosecond elapsed, agreeing with wall time within 0.25 seconds. A disabled or unavailable store supplies no counts.
+
+`average_cores` divides CPU seconds by elapsed seconds **for each run** before combining them. It is not a peak or percentage. `peak_commit_bytes` is peak committed memory, not physical RAM. `total_processes` includes descendants, not simultaneous workers. The ranges describe previous successes across local chats, not a guarantee or a confidence interval. They can mix different projects and input sizes. For time on **this** checkout with **these** inputs use `switchyard_estimate` instead.
 
 ## Where should I run a check?
 

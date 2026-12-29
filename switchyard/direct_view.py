@@ -2,6 +2,8 @@
 
 from collections import defaultdict
 
+from .direct import WINDOW_DAYS
+
 
 def _samples(group, field, reduce):
     measured = [row[field] for row in group if row[field] is not None]
@@ -37,7 +39,7 @@ def summarize(snapshot):
     return {
         "status": "ok",
         "limited": snapshot["limited"],
-        "window_days": 30,
+        "window_days": WINDOW_DAYS,
         "running": sum(row["state"] == "running" for row in snapshot["rows"]),
         "groups": [_group(key, grouped[key]) for key in sorted(grouped)],
         "advisory": (

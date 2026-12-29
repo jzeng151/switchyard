@@ -5,7 +5,7 @@ from statistics import median
 MINIMUM = 3
 
 
-def _range(values):
+def measured_range(values):
     ordered = sorted(values)
     return {"min": ordered[0], "median": median(ordered), "max": ordered[-1]}
 
@@ -25,7 +25,7 @@ def summarize(pairs, *, limited):
     return {
         **result,
         "status": "estimated",
-        "startup_wait_s": _range(wait for wait, _ in pairs),
-        "execution_s": _range(elapsed for _, elapsed in pairs),
-        "total_s": _range(wait + elapsed for wait, elapsed in pairs),
+        "startup_wait_s": measured_range(wait for wait, _ in pairs),
+        "execution_s": measured_range(elapsed for _, elapsed in pairs),
+        "total_s": measured_range(wait + elapsed for wait, elapsed in pairs),
     }

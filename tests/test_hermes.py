@@ -1122,6 +1122,7 @@ def exercise():
         "switchyard_logs",
         "switchyard_overview",
         "switchyard_placement",
+        "switchyard_predict",
         "switchyard_projects",
         "switchyard_run",
         "switchyard_status",
@@ -1177,6 +1178,11 @@ def exercise():
 
         assert call("direct") == {"status": "disabled"}
         assert "error" in call("direct", command="invalid")
+        selection = {"source": "terminal", "kind": "build"}
+        assert call("predict", **selection) == {"status": "disabled"}
+        assert "error" in call("predict", **selection, command="invalid")
+        assert "error" in call("predict", kind="build")
+        assert "error" in call("predict", source="switchyard", kind="build")
         operator("enable")
         assert call("direct")["groups"] == []
         assert "error" in call("run")  # No decision, no measurement.
@@ -1245,6 +1251,29 @@ def exercise():
             for s in (job, receipt["process"], root.name, session, other, "PRIVATE-")
         )
         assert len(prompts) == 2
+        assert call("predict", chat=session, **selection)["samples"] == 1
+        for _ in range(2):
+            operator(
+                "run",
+                "--kind",
+                "build",
+                "--",
+                sys.executable,
+                "-I",
+                "-c",
+                "print('PRIVATE-SAMPLE')",
+            )
+        prediction = call("predict", chat=other, **selection)
+        assert prediction["status"] == "estimated" and prediction["samples"] == 3, (
+            prediction
+        )
+        assert prediction == json.loads(operator("predict", "--kind", "build").stdout)
+        assert call("predict", source="switchyard", kind="unittest")["samples"] == 1
+        assert not any(
+            s in str(prediction)
+            for s in (job, receipt["process"], session, other, root.name, "PRIVATE-")
+        )
+        final = call("direct", chat=session)
         for platform in (
             "telegram",
             "discord",
@@ -1259,14 +1288,19 @@ def exercise():
                 platform=platform, session_key="sy-local-route", session_id=session
             )
             report = call("direct")
+            forecast = call("predict", **selection)
             if platform in ("cli", "local", "tui", "desktop"):
                 assert report == final, (platform, report)
+                assert forecast == prediction
             else:
                 assert report == {"status": "unavailable"}, (platform, report)
+                assert forecast == {"status": "unavailable"}
         operator("disable")
         assert call("direct") == {"status": "disabled"}
+        assert call("predict", **selection) == {"status": "disabled"}
         operator("enable")
         assert call("direct")["groups"] == []
+        assert call("predict", **selection)["samples"] == 0 and len(prompts) == 2
         assert call("status", chat=session, job_id=job) == result
         print(
             "direct: explicit opt-in, simultaneous sources, privacy, counters and opt-out OK"
